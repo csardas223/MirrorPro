@@ -54,7 +54,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener {
         const val EXTRA_DATA = "data"
         private const val CHANNEL = "mirror"
         private const val NOTIF_ID = 1
-        private const val MAX_LONG_SIDE = 720
+        private const val MAX_LONG_SIDE = 1280
         private const val FPS = 30
     }
 
