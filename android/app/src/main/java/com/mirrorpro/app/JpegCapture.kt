@@ -47,6 +47,9 @@ class JpegCapture(
     /** JPEG quality (10..95), set from the browser's settings or by adaptive step-down. */
     @Volatile var quality = 50
 
+    /** Overdrive: encode on a high-priority thread so frames are ready as soon as the link is. */
+    @Volatile var overdrive = false
+
     /** Must be called while the service is already in the foreground (type mediaProjection). */
     fun start(w: Int, h: Int) {
         val done = java.util.concurrent.CountDownLatch(1)
@@ -102,6 +105,9 @@ class JpegCapture(
         val img = held ?: return
         held = null
         wanted = false
+        if (overdrive) {
+            try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) } catch (_: Throwable) {}
+        }
         val jpeg = try { encode(img) } catch (_: Throwable) { null } finally { img.close() }
         if (jpeg != null) onJpeg(jpeg) else wanted = true
     }

@@ -101,6 +101,10 @@ class ScreenCapture(
 
     override fun changeCaptureFormat(w: Int, h: Int, fps: Int) = resize(w, h)
 
+    /** The live MediaProjection, for playback audio capture (null while paused). */
+    @Synchronized
+    fun projection(): MediaProjection? = projection
+
     @Synchronized
     override fun dispose() { disposed = true }
 

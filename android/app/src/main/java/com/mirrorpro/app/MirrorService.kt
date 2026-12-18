@@ -5,6 +5,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -13,10 +16,13 @@ import android.media.projection.MediaProjection
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.MediaStore
+import android.util.Base64
 import android.view.Display
 import org.json.JSONObject
 import org.webrtc.DataChannel
@@ -37,6 +43,7 @@ import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -49,6 +56,12 @@ import java.util.concurrent.ScheduledExecutorService
 class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
     companion object {
+        /** The running service, for TrackpadActivity (same pattern as ControlService.instance). */
+        @Volatile var instance: MirrorService? = null
+
+        fun trackpad(on: Boolean) { instance?.setTrackpad(on) }
+        fun trackpadEvent(o: JSONObject) { instance?.sendToBrowser(o) }
+
         const val ACTION_START = "com.mirrorpro.app.START"
         const val ACTION_STOP = "com.mirrorpro.app.STOP"
         const val ACTION_RESUME = "com.mirrorpro.app.RESUME"
@@ -64,6 +77,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         private const val RESUME_CHANNEL = "resume"
         private const val MAX_LONG_SIDE = 1280
         private const val FPS = 30
+        private const val MAX_FILE = 64 * 1024 * 1024
     }
 
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
@@ -107,6 +121,13 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     // Bluetooth mode.
     private var ble: BleServer? = null
     @Volatile private var jpeg: JpegCapture? = null
+    private var bleOverdrive = false
+
+    // Trackpad mode, phone audio (Wi-Fi), file drops.
+    @Volatile private var trackpadOn = false
+    private var audio: AudioCapture? = null
+    private var audioWanted = false
+    private val files = HashMap<String, FileSession>()
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) {}
@@ -128,6 +149,11 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             // Bluetooth / Wi-Fi link up and wait for the user to resume.
             worker.execute { pauseCapture() }
         }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -213,6 +239,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
     override fun onDestroy() {
         if (!stopping) stopEverything("Stopped")
+        if (instance === this) instance = null
         super.onDestroy()
     }
 
@@ -252,6 +279,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         capW = w; capH = hh
         cap.startCapture(w, hh, FPS)
         capture = cap
+        startAudioFor(cap.projection())
     }
 
     /** Bluetooth: start a JpegCapture feeding the existing BLE server. */
@@ -261,6 +289,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         capW = w; capH = h
         val cap = JpegCapture(applicationContext, data, projectionCallback) { server.offerFrame(it) }
         cap.quality = jpegQuality
+        cap.overdrive = bleOverdrive
         cap.start(w, h)
         jpeg = cap
         server.captureRestarted()
@@ -275,6 +304,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         capture = null
         try { jpeg?.stop() } catch (_: Throwable) {}
         jpeg = null
+        stopAudio()
         main.post { if (started && !stopping) foreground(false, "Paused. Tap to resume mirroring") }
         status("Paused: phone locked or sharing stopped. Tap Resume")
         showResumeNotification()
@@ -299,6 +329,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         }
         paused = false
         AppState.setPaused(false)
+        if (!bleMode) startAudioFor(capture?.projection())
         try { getSystemService(NotificationManager::class.java).cancel(RESUME_NOTIF_ID) } catch (_: Throwable) {}
         status(if (bleMode) "Mirroring resumed (Bluetooth)" else if (pc != null) "Connected" else "Ready. Enter the code in the browser")
         sendInfo()
@@ -362,7 +393,9 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             if (w != capW || h != capH) { capW = w; capH = h; jpeg?.resize(w, h) }
             jpegQuality = q
             jpeg?.quality = q
-            ble?.configure(q, fps, auto)
+            bleOverdrive = m.optBoolean("od", false)
+            jpeg?.overdrive = bleOverdrive
+            ble?.configure(q, fps, auto, bleOverdrive)
         } else {
             wifiLong = long
             wifiFps = fps
@@ -569,6 +602,8 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     }
 
     private fun closePeer(newStatus: String?) {
+        stopAudio()
+        audioWanted = false
         dc?.let { try { it.unregisterObserver(); it.close(); it.dispose() } catch (_: Throwable) {} }
         dc = null
         pc?.let { try { it.close(); it.dispose() } catch (_: Throwable) {} }
@@ -594,6 +629,54 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                     reply(JSONObject().put("t", "touches").put("phone", ok))
                 }
             }
+            "audio" -> worker.execute { if (started && !stopping) setAudio(m.optBoolean("on", false), reply) }
+            "rotate" -> worker.execute {
+                val ok = ScreenRotate.rotate(this, m.optInt("d", 1))
+                reply(JSONObject().put("t", "rotate").put("ok", ok))
+            }
+            "clip" -> worker.execute {
+                val s = m.optString("s", "")
+                val ok = try {
+                    val cm = getSystemService(ClipboardManager::class.java)
+                    cm.setPrimaryClip(ClipData.newPlainText("Mirror Pro", s))
+                    true
+                } catch (_: Throwable) { false }
+                reply(JSONObject().put("t", "clip_ok").put("ok", ok))
+            }
+            "clip_get" -> worker.execute {
+                var s = ""
+                val ok = try {
+                    val cm = getSystemService(ClipboardManager::class.java)
+                    if (cm.hasPrimaryClip()) s = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+                    s.isNotEmpty()
+                } catch (_: Throwable) { false }
+                reply(JSONObject().put("t", "clip").put("s", s).put("ok", ok))
+            }
+            "file" -> worker.execute {
+                val id = m.optString("id")
+                if (id.isNotEmpty()) {
+                    if (files.size >= 4) files.clear()
+                    files[id] = FileSession(sanitizeName(m.optString("name", "file")), m.optString("mime", "application/octet-stream").ifEmpty { "application/octet-stream" })
+                }
+            }
+            "file_chunk" -> worker.execute {
+                val id = m.optString("id")
+                val ses = files[id] ?: return@execute
+                val bytes = try { Base64.decode(m.optString("d", ""), Base64.DEFAULT) } catch (_: Throwable) { null } ?: return@execute
+                if (ses.got + bytes.size > MAX_FILE) { files.remove(id); return@execute }
+                ses.out.write(bytes)
+                ses.got += bytes.size
+            }
+            "file_end" -> worker.execute {
+                val id = m.optString("id")
+                val ses = files.remove(id)
+                if (ses == null) {
+                    reply(JSONObject().put("t", "file_done").put("id", id).put("ok", false).put("err", "no_file"))
+                    return@execute
+                }
+                val err = saveDownload(ses.name, ses.mime, ses.out.toByteArray())
+                reply(JSONObject().put("t", "file_done").put("id", id).put("ok", err == null).put("name", ses.name).put("err", err ?: ""))
+            }
             else -> {
                 val svc = ControlService.instance
                 if (svc == null) reply(JSONObject().put("t", "error").put("m", "control_off"))
@@ -617,7 +700,93 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             .put("on", d?.state != Display.STATE_OFF)
             .put("control", ControlService.instance != null)
             .put("paused", paused)
+            .put("tp", trackpadOn)
+            .put("mtu", if (bleMode) ble?.mtuValue() ?: 0 else 0)
         if (bleMode) ble?.sendJson(o.toString(), true) else send(dc, o)
+    }
+
+    // ---------------- trackpad, audio, clipboard, files ----------------
+
+    /** Phone -> browser JSON from outside the worker (TrackpadActivity). */
+    fun sendToBrowser(o: JSONObject) {
+        if (!started || stopping) return
+        if (bleMode) ble?.sendJson(o.toString(), false)
+        else worker.execute { send(dc, o) }
+    }
+
+    fun setTrackpad(on: Boolean) {
+        trackpadOn = on
+        sendToBrowser(JSONObject().put("t", "tp").put("on", on))
+    }
+
+    private fun startAudioFor(proj: MediaProjection?) {
+        if (bleMode || !audioWanted || audio != null || proj == null) return
+        val a = AudioCapture(proj) { bytes, n -> sendAudio(bytes, n) }
+        audio = if (a.start()) a else null
+    }
+
+    private fun stopAudio() {
+        try { audio?.stop() } catch (_: Throwable) {}
+        audio = null
+    }
+
+    private fun setAudio(on: Boolean, reply: (JSONObject) -> Unit) {
+        if (bleMode) {
+            reply(JSONObject().put("t", "audio").put("on", false).put("err", "audio_wifi_only"))
+            return
+        }
+        if (on) {
+            audioWanted = true
+            val proj = capture?.projection()
+            if (audio == null) startAudioFor(proj)
+            if (audio != null) reply(JSONObject().put("t", "audio").put("on", true))
+            else reply(JSONObject().put("t", "audio").put("on", false).put("err", if (proj == null) "no_capture" else "audio_failed"))
+        } else {
+            audioWanted = false
+            stopAudio()
+            reply(JSONObject().put("t", "audio").put("on", false))
+        }
+    }
+
+    /** Binary data channel frame: byte 0 = 1 (PCM16 mono 16 kHz), then the samples. */
+    private fun sendAudio(bytes: ByteArray, n: Int) {
+        if (n <= 0 || bleMode) return
+        val out = ByteArray(n + 1)
+        out[0] = 1
+        System.arraycopy(bytes, 0, out, 1, n)
+        worker.execute {
+            val c = dc ?: return@execute
+            if (c.state() != DataChannel.State.OPEN) return@execute
+            if (c.bufferedAmount() > 512 * 1024) return@execute
+            try { c.send(DataChannel.Buffer(ByteBuffer.wrap(out), true)) } catch (_: Throwable) {}
+        }
+    }
+
+    private fun sanitizeName(raw: String): String {
+        val n = raw.replace(Regex("[/\\\\:*?\"<>|\\u0000-\\u001f]"), "_").trim().take(120)
+        return n.ifEmpty { "file" }
+    }
+
+    /** Saves into the phone's Downloads folder through MediaStore (no storage permission needed). */
+    private fun saveDownload(name: String, mime: String, data: ByteArray): String? {
+        val resolver = contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = try { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) } catch (_: Throwable) { null } ?: return "no_store"
+        return try {
+            resolver.openOutputStream(uri)?.use { it.write(data) } ?: return "no_stream"
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            null
+        } catch (t: Throwable) {
+            try { resolver.delete(uri, null, null) } catch (_: Throwable) {}
+            t.message ?: "write_failed"
+        }
     }
 
     // ---------------- misc ----------------
@@ -697,7 +866,9 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         try { getSystemService(NotificationManager::class.java).cancel(RESUME_NOTIF_ID) } catch (_: Throwable) {}
         wake(false)
         ScreenDim.restore(this)
+        ScreenRotate.restore(this)
         ShowTaps.restore(this)
+        trackpadOn = false
         AppState.setPaused(false)
         val done = java.util.concurrent.CountDownLatch(1)
         worker.execute {
@@ -706,6 +877,8 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                 closePeer(null)
                 ble?.stop(); ble = null
                 jpeg?.stop(); jpeg = null
+                stopAudio()
+                files.clear()
                 signaling?.close(); signaling = null
                 capture?.stopCapture(); capture?.dispose(); capture = null
                 track?.dispose(); track = null
@@ -724,6 +897,11 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         AppState.set(false, finalStatus)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private class FileSession(val name: String, val mime: String) {
+        val out = ByteArrayOutputStream()
+        var got = 0
     }
 
     /** SdpObserver with no-op defaults. */

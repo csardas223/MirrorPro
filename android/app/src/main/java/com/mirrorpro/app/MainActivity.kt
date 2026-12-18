@@ -4,6 +4,8 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -13,11 +15,15 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
 
 class MainActivity : Activity() {
 
@@ -31,7 +37,12 @@ class MainActivity : Activity() {
     private lateinit var wifiRadio: RadioButton
     private lateinit var bleRadio: RadioButton
     private lateinit var dimBox: CheckBox
+    private lateinit var autoBox: CheckBox
     private lateinit var resumeButton: Button
+    private lateinit var trackpadButton: Button
+    private lateinit var qrView: ImageView
+    private var qrCode = ""
+    private var autoStartPending = false
     private var writeAsked = false
     private var batteryAsked = false
     private val listener: () -> Unit = { refresh() }
@@ -52,6 +63,9 @@ class MainActivity : Activity() {
             setTextIsSelectable(true)
         }
         col.addView(codeView)
+        qrView = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; contentDescription = "Pairing QR code" }
+        col.addView(qrView, LinearLayout.LayoutParams(dp(200), dp(200)).apply { topMargin = dp(6) })
+        col.addView(label("Scan this QR on the Chromebook (Scan QR on the page) or open the link it holds.").apply { textSize = 12f })
         newCodeButton = Button(this).apply {
             text = "New code"
             setOnClickListener { AppState.newCode(this@MainActivity); refresh() }
@@ -78,6 +92,13 @@ class MainActivity : Activity() {
         }
         col.addView(dimBox)
 
+        autoBox = CheckBox(this).apply {
+            text = "Start mirroring when the app opens"
+            isChecked = prefs().getBoolean("autostart", true)
+            setOnCheckedChangeListener { _, on -> prefs().edit().putBoolean("autostart", on).apply() }
+        }
+        col.addView(autoBox)
+
         startButton = Button(this).apply { setOnClickListener { writeAsked = false; onStartStop() } }
         col.addView(startButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(16) })
         resumeButton = Button(this).apply {
@@ -85,6 +106,14 @@ class MainActivity : Activity() {
             setOnClickListener { askForCapture(REQ_RESUME) }
         }
         col.addView(resumeButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        trackpadButton = Button(this).apply {
+            text = "Trackpad mode"
+            setOnClickListener {
+                if (AppState.running) startActivity(Intent(this@MainActivity, TrackpadActivity::class.java))
+                else statusView.text = "Status: Start mirroring first"
+            }
+        }
+        col.addView(trackpadButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         statusView = TextView(this).apply { setPadding(0, dp(8), 0, dp(16)) }
         col.addView(statusView)
@@ -116,8 +145,11 @@ class MainActivity : Activity() {
             // In case a session was killed mid-way.
             restoreName(this)
             ScreenDim.restore(this)
+            ScreenRotate.restore(this)
             ShowTaps.restore(this)
         }
+        // Opening the app starts mirroring by itself: one tap on the system screen-capture prompt.
+        autoStartPending = savedInstanceState == null && !AppState.running && prefs().getBoolean("autostart", true)
     }
 
     private fun prefs() = getSharedPreferences("mirrorpro", MODE_PRIVATE)
@@ -128,6 +160,16 @@ class MainActivity : Activity() {
         super.onResume()
         AppState.addListener(listener)
         refresh()
+        if (autoStartPending) {
+            autoStartPending = false
+            window.decorView.post {
+                if (!isFinishing && !isDestroyed && !AppState.running) {
+                    writeAsked = false
+                    batteryAsked = false
+                    onStartStop()
+                }
+            }
+        }
     }
 
     override fun onPause() {
@@ -137,12 +179,19 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         val running = AppState.running
-        codeView.text = AppState.code(this)
+        val code = AppState.code(this)
+        codeView.text = code
+        if (qrCode != code) {
+            qrCode = code
+            qrView.setImageBitmap(qrBitmap("https://" + getString(R.string.web_url) + "/#" + code))
+        }
         startButton.text = if (running) "Stop" else "Start"
         newCodeButton.isEnabled = !running
         wifiRadio.isEnabled = !running
         bleRadio.isEnabled = !running
         dimBox.isEnabled = !running
+        autoBox.isEnabled = !running
+        trackpadButton.isEnabled = running
         resumeButton.visibility = if (running && AppState.paused) android.view.View.VISIBLE else android.view.View.GONE
         statusView.text = "Status: " + AppState.status
         val enabled = ControlService.isEnabled(this)
@@ -165,8 +214,8 @@ class MainActivity : Activity() {
             }
             if (!bluetoothOn()) { askBluetoothOn(); return }
         }
-        if (dimBox.isChecked && !ScreenDim.canWrite(this) && !writeAsked) {
-            // Dimming needs "Modify system settings"; without it mirroring still works, undimmed.
+        if (!ScreenDim.canWrite(this) && !writeAsked) {
+            // Dimming, rotate and show-taps need "Modify system settings"; without it mirroring still works.
             writeAsked = true
             try {
                 @Suppress("DEPRECATION")
@@ -207,10 +256,15 @@ class MainActivity : Activity() {
     }
 
     private fun askNotifThenCapture() {
+        val need = ArrayList<String>()
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+        ) need.add(Manifest.permission.POST_NOTIFICATIONS)
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            need.add(Manifest.permission.RECORD_AUDIO) // phone audio forwarding (Wi-Fi), optional
+        }
+        if (need.isNotEmpty()) {
+            requestPermissions(need.toTypedArray(), REQ_NOTIF)
             return
         }
         askForCapture()
@@ -264,6 +318,25 @@ class MainActivity : Activity() {
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    /** QR for the pairing URL (the controller page reads the code from the #hash). */
+    private fun qrBitmap(text: String): Bitmap? = try {
+        val size = 480
+        val hints = mapOf(EncodeHintType.MARGIN to 1)
+        val m = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val black = Color.BLACK
+        val white = Color.WHITE
+        val px = IntArray(size * size)
+        for (y in 0 until size) {
+            val row = y * size
+            for (x in 0 until size) px[row + x] = if (m[x, y]) black else white
+        }
+        bmp.setPixels(px, 0, size, 0, 0, size, size)
+        bmp
+    } catch (_: Throwable) {
+        null
+    }
 
     companion object {
         private const val REQ_NOTIF = 10

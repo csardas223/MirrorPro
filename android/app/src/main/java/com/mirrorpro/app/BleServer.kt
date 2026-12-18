@@ -60,6 +60,7 @@ class BleServer(
         private const val MAX_ATTR = 512
         private const val REFRESH_MS = 2000L     // resend the last frame when the screen is still
         private const val SENT_TIMEOUT_MS = 1500L
+        private const val OD_WINDOW = 4          // overdrive: notifications allowed in flight at once
         private const val PREFS = "mirrorpro"
     }
 
@@ -75,7 +76,7 @@ class BleServer(
     private lateinit var infoChar: BluetoothGattCharacteristic
 
     private var device: BluetoothDevice? = null
-    private var mtu = 23
+    @Volatile private var mtu = 23
     private var frameSubscribed = false
     private var infoSubscribed = false
     private var infoValue = ByteArray(0)
@@ -84,7 +85,7 @@ class BleServer(
     // Sending.
     private val msgQueue = ArrayDeque<ByteArray>()     // INFO notifications, sent before frame chunks
     private var chunks: ArrayDeque<ByteArray>? = null  // remaining chunks of the frame in flight
-    private var inFlight = false
+    private var inFlightCount = 0
     private var inFlightAt = 0L
     private var frameId = 0
     private var frameStartedAt = 0L
@@ -101,6 +102,10 @@ class BleServer(
     private var quality = 50
     private var minFrameMs = 100L   // fps cap (10 fps)
     private var auto = false
+    private var overdrive = false
+
+    /** Negotiated ATT MTU, shown to the browser so it can size file chunks. */
+    fun mtuValue(): Int = mtu
 
     /** A new capture replaced the old one (resume after a pause): ask it for a frame. Any thread. */
     fun captureRestarted() = handler.post {
@@ -108,12 +113,19 @@ class BleServer(
         pump()
     }
 
-    /** Browser settings: JPEG quality 10..95, fps cap 1..30, adaptive step-down on/off. Any thread. */
-    fun configure(q: Int, fps: Int, autoAdjust: Boolean) = handler.post {
+    /** Browser settings: JPEG quality 10..95, fps cap 1..30, adaptive step-down, overdrive. Any thread. */
+    fun configure(q: Int, fps: Int, autoAdjust: Boolean, overdriveOn: Boolean) = handler.post {
         quality = q.coerceIn(10, 95)
         minFrameMs = 1000L / fps.coerceIn(1, 30)
         auto = autoAdjust
+        overdrive = overdriveOn
         fpsWindowStart = 0L; fpsCount = 0
+        // Overdrive re-asserts the 2M PHY (the fastest BLE radio mode) on the active link.
+        device?.let { dev ->
+            try {
+                server?.setPreferredPhy(dev, BluetoothDevice.PHY_LE_2M_MASK, BluetoothDevice.PHY_LE_2M_MASK, BluetoothDevice.PHY_OPTION_NO_PREFERRED)
+            } catch (_: Throwable) {}
+        }
         onQuality?.invoke(quality)
         handler.removeCallbacks(pumpLater)
         pump()
@@ -273,7 +285,16 @@ class BleServer(
         }
 
         override fun onMtuChanged(dev: BluetoothDevice, m: Int) {
-            handler.post { if (dev == device) mtu = m }
+            handler.post {
+                if (dev == device) {
+                    mtu = m
+                    if (overdrive) {
+                        try {
+                            server?.setPreferredPhy(dev, BluetoothDevice.PHY_LE_2M_MASK, BluetoothDevice.PHY_LE_2M_MASK, BluetoothDevice.PHY_OPTION_NO_PREFERRED)
+                        } catch (_: Throwable) {}
+                    }
+                }
+            }
         }
 
         override fun onCharacteristicReadRequest(dev: BluetoothDevice, requestId: Int, offset: Int, c: BluetoothGattCharacteristic) {
@@ -357,7 +378,7 @@ class BleServer(
 
         override fun onNotificationSent(dev: BluetoothDevice, status: Int) {
             handler.post {
-                inFlight = false
+                if (inFlightCount > 0) inFlightCount--
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     // Drop the rest of this frame; the browser discards incomplete frames.
                     chunks = null
@@ -377,6 +398,8 @@ class BleServer(
             if (!infoSubscribed || device == null) return@post
             if (b.size > payloadMax()) return@post // too big for one notification; the browser can read INFO instead
             if (isInfo) msgQueue.removeAll { true } // only the newest info matters
+            // Cursor moves and other small events must not pile up behind a slow link.
+            if (!isInfo && msgQueue.size >= 16) return@post
             msgQueue.add(b)
             pump()
         }
@@ -394,7 +417,7 @@ class BleServer(
     private fun payloadMax() = minOf(mtu - 3, MAX_ATTR)
 
     private fun resetSend() {
-        msgQueue.clear(); chunks = null; inFlight = false; pendingJpeg = null; requested = false
+        msgQueue.clear(); chunks = null; inFlightCount = 0; pendingJpeg = null; requested = false
         prepared.clear()
     }
 
@@ -405,33 +428,37 @@ class BleServer(
     }
 
     private fun pump() {
-        if (closed || inFlight) return
+        if (closed) return
         val dev = device ?: return
         val s = server ?: return
+        val maxOut = if (overdrive) OD_WINDOW else 1
+        while (inFlightCount < maxOut) {
+            val msg = msgQueue.pollFirst()
+            if (msg != null) {
+                if (!notify(s, dev, infoChar, msg)) break
+                continue
+            }
 
-        val msg = msgQueue.pollFirst()
-        if (msg != null) { notify(s, dev, infoChar, msg); return }
-
-        var q = chunks
-        if (q == null || q.isEmpty()) {
-            if (q != null) { chunks = null; frameDone() }
-            if (!frameSubscribed) return
-            val jpeg = pendingJpeg
-            if (jpeg == null) { requestFrame(); return }
-            val now = SystemClock.uptimeMillis()
-            val wait = minFrameMs - (now - frameStartedAt)
-            if (wait > 0) { handler.removeCallbacks(pumpLater); handler.postDelayed(pumpLater, wait); return }
-            pendingJpeg = null
-            q = chunk(jpeg)
-            if (q == null) return
-            chunks = q
-            frameStartedAt = now
-            lastJpeg = jpeg
-            // Start encoding the next frame while this one goes out.
-            requestFrame()
+            var q = chunks
+            if (q == null || q.isEmpty()) {
+                if (q != null) { chunks = null; frameDone() }
+                if (!frameSubscribed) break
+                val jpeg = pendingJpeg
+                if (jpeg == null) { requestFrame(); break }
+                val now = SystemClock.uptimeMillis()
+                val wait = minFrameMs - (now - frameStartedAt)
+                if (wait > 0) { handler.removeCallbacks(pumpLater); handler.postDelayed(pumpLater, wait); break }
+                pendingJpeg = null
+                q = chunk(jpeg) ?: break
+                chunks = q
+                frameStartedAt = now
+                lastJpeg = jpeg
+                // Start encoding the next frame while this one goes out.
+                requestFrame()
+            }
+            val next = q.pollFirst() ?: break
+            if (!notify(s, dev, frameChar, next)) break
         }
-        val next = q.pollFirst() ?: return
-        notify(s, dev, frameChar, next)
     }
 
     private val pumpLater = Runnable { pump() }
@@ -464,9 +491,13 @@ class BleServer(
         val span = now - fpsWindowStart
         if (span >= 3000 && auto) {
             val fps = fpsCount * 1000.0 / span
+            // Overdrive lets auto quality climb higher and reacts a little sooner.
+            val low = if (overdrive) 4.0 else 3.0
+            val high = if (overdrive) 7.0 else 6.5
+            val cap = if (overdrive) 70 else 50
             val q = when {
-                fps < 3.0 && quality > 25 -> quality - 5
-                fps > 6.5 && quality < 50 -> quality + 5
+                fps < low && quality > 25 -> quality - 5
+                fps > high && quality < cap -> quality + 5
                 else -> quality
             }
             if (q != quality) { quality = q; onQuality?.invoke(q) }
@@ -477,9 +508,7 @@ class BleServer(
     }
 
     @Suppress("DEPRECATION")
-    private fun notify(s: BluetoothGattServer, dev: BluetoothDevice, c: BluetoothGattCharacteristic, value: ByteArray) {
-        inFlight = true
-        inFlightAt = SystemClock.uptimeMillis()
+    private fun notify(s: BluetoothGattServer, dev: BluetoothDevice, c: BluetoothGattCharacteristic, value: ByteArray): Boolean {
         val ok = try {
             if (Build.VERSION.SDK_INT >= 33) {
                 s.notifyCharacteristicChanged(dev, c, false, value) == android.bluetooth.BluetoothStatusCodes.SUCCESS
@@ -488,13 +517,16 @@ class BleServer(
                 s.notifyCharacteristicChanged(dev, c, false)
             }
         } catch (_: Throwable) { false }
-        if (!ok) {
+        if (ok) {
+            inFlightCount++
+            inFlightAt = SystemClock.uptimeMillis()
+        } else {
             // The stack is busy (or the link dropped). Retry this frame later from the newest image.
-            inFlight = false
             if (c === frameChar) chunks = null
             handler.removeCallbacks(pumpLater)
             handler.postDelayed(pumpLater, 20)
         }
+        return ok
     }
 
     /** Watchdog: recovers from a lost onNotificationSent and refreshes a still screen. */
@@ -502,9 +534,10 @@ class BleServer(
         override fun run() {
             if (closed) return
             val now = SystemClock.uptimeMillis()
-            if (inFlight && now - inFlightAt > SENT_TIMEOUT_MS) { inFlight = false; chunks = null }
-            if (device != null && frameSubscribed && !inFlight && (chunks == null) && pendingJpeg == null &&
-                now - lastFrameAt > REFRESH_MS
+            if (inFlightCount > 0 && now - inFlightAt > SENT_TIMEOUT_MS) { inFlightCount = 0; chunks = null }
+            val refresh = if (overdrive) 1200L else REFRESH_MS
+            if (device != null && frameSubscribed && inFlightCount == 0 && (chunks == null) && pendingJpeg == null &&
+                now - lastFrameAt > refresh
             ) {
                 lastJpeg?.let { pendingJpeg = it }
                 requested = false // the capture side may be waiting for a screen change; that is fine

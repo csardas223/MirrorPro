@@ -48,4 +48,6 @@ android {
 dependencies {
     implementation("io.getstream:stream-webrtc-android:1.3.10")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // QR pairing: only the QR encoder is used (a few hundred KB).
+    implementation("com.google.zxing:core:3.5.3")
 }
