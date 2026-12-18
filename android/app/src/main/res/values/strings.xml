@@ -3,7 +3,6 @@
     <string name="app_name">Mirror Pro</string>
     <string name="control_service_label">Mirror Pro control</string>
     <string name="control_service_desc">Lets the Mirror Pro page on your Chromebook tap, swipe, type and press Back/Home on this phone while mirroring is running. It is also used by Trackpad mode. Nothing is collected or sent anywhere except the live screen stream to the browser you pair with.</string>
-    <string name="trackpad_label">Mirror Pro trackpad</string>
     <!-- GitHub Pages address of the controller. -->
     <string name="web_url">csardas223.github.io/MirrorPro</string>
 </resources>

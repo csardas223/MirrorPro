@@ -58,7 +58,7 @@ import java.util.concurrent.ScheduledExecutorService
 class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
     companion object {
-        /** The running service, for TrackpadActivity (same pattern as ControlService.instance). */
+        /** The running service, for ControlService (same pattern as ControlService.instance). */
         @Volatile var instance: MirrorService? = null
 
         fun trackpad(on: Boolean) { instance?.setTrackpad(on) }
@@ -715,21 +715,16 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                 reply(JSONObject().put("t", "file_done").put("id", id).put("ok", err == null).put("name", ses.name).put("err", err ?: ""))
             }
             "tp_open" -> worker.execute {
-                val svc = ControlService.instance
-                if (svc == null) {
+                if (ControlService.instance == null) {
                     reply(JSONObject().put("t", "tp_err").put("m", "control_off"))
                 } else {
-                    try {
-                        // An accessibility service may start an activity from the background.
-                        svc.startActivity(Intent(svc, TrackpadActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        reply(JSONObject().put("t", "tp_ok"))
-                    } catch (_: Throwable) {
-                        reply(JSONObject().put("t", "tp_err").put("m", "open_failed"))
-                    }
+                    // Trackpad mode only spawns the cursor on the phone screen; no pad screen opens.
+                    ControlService.setTrackpadMode(true)
+                    reply(JSONObject().put("t", "tp_ok"))
                 }
             }
             "tp_close" -> worker.execute {
-                TrackpadActivity.finishCurrent()
+                ControlService.setTrackpadMode(false)
                 reply(JSONObject().put("t", "tp").put("on", false))
             }
             else -> {
@@ -762,7 +757,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
     // ---------------- trackpad, audio, clipboard, files ----------------
 
-    /** Phone -> browser JSON from outside the worker (TrackpadActivity). */
+    /** Phone -> browser JSON from outside the worker (trackpad state changes). */
     fun sendToBrowser(o: JSONObject) {
         if (!started || stopping) return
         if (bleMode) ble?.sendJson(o.toString(), false)
@@ -922,6 +917,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         ScreenRotate.restore(this)
         ShowTaps.restore(this)
         trackpadOn = false
+        try { ControlService.setTrackpadMode(false) } catch (_: Throwable) {}
         try { ControlService.instance?.hideHover() } catch (_: Throwable) {}
         AppState.setPaused(false)
         val done = java.util.concurrent.CountDownLatch(1)

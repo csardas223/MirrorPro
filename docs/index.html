@@ -44,10 +44,9 @@
   a.btn { display: inline-block; padding: 2px 8px; border: 1px solid ButtonBorder; border-radius: 4px;
           background: ButtonFace; color: ButtonText; text-decoration: none; font: inherit; }
   #tpBadge { font-size: 12px; padding: 1px 7px; border-radius: 8px; background: #4da3ff; color: #000; }
-  #tpCursor, #hoverCursor { position: fixed; left: 0; top: 0; width: 22px; height: 22px; z-index: 10000;
+  #hoverCursor { position: fixed; left: 0; top: 0; width: 22px; height: 22px; z-index: 10000;
               pointer-events: none; will-change: transform; filter: drop-shadow(0 1px 1px rgba(0,0,0,0.6)); }
-  #tpCursor[hidden], #hoverCursor[hidden] { display: none; }
-  .tp-hover { outline: 2px solid #4da3ff !important; outline-offset: 2px; }
+  #hoverCursor[hidden] { display: none; }
   #drop { position: fixed; inset: 0; z-index: 9000; display: flex; align-items: center; justify-content: center;
           background: rgba(20, 80, 160, 0.35); border: 3px dashed #4da3ff; color: #fff; font-size: 22px;
           pointer-events: none; text-shadow: 0 1px 2px #000; }
@@ -106,7 +105,7 @@
     <button id="scanQr" hidden title="Read the pairing code from the phone's QR with the camera">Scan QR</button>
   </span>
   <span id="status" title="Connection status">Not connected</span>
-  <span id="tpBadge" hidden title="Trackpad mode is on">Trackpad</span>
+  <span id="tpBadge" hidden title="Trackpad mode is on: a cursor is shown on the phone screen">Trackpad</span>
   <span id="stats" hidden></span>
   <button class="linkbtn" id="statsToggle" title="Show connection speed and latency">stats</button>
   <button class="linkbtn" id="setToggle" title="Picture and audio settings">settings</button>
@@ -127,7 +126,7 @@
   <div class="row" id="rowMode">
     <span class="grp" role="group" aria-label="Control mode">
       <button id="modeTouch" class="mode on" title="Touch the video to control the phone">Touch</button>
-      <button id="modePad" class="mode" title="Use the phone screen as a trackpad for the phone (tap, drag and scroll on the phone)">Trackpad</button>
+      <button id="modePad" class="mode" title="Trackpad mode: show a cursor on the phone screen; drag anywhere on the phone to move it, tap the phone screen to tap at the cursor">Trackpad</button>
     </span>
     <span class="grp">
       <button id="full" title="Fullscreen the phone picture">Full</button>
@@ -200,8 +199,8 @@
     <h3>Use it</h3>
     <ul>
       <li><b>Touch mode</b>: click the video to tap the phone, hold half a second for a long press, drag to swipe, wheel to scroll.</li>
-      <li><b>Trackpad mode</b>: press <b>Trackpad</b> here (or Trackpad mode in the phone app). The phone screen becomes a touch pad for the phone: slide one finger to move the pointer on the phone picture (it stays inside the picture, same speed in every direction), tap to tap the phone at the pointer, hold then move (or tap then move again quickly) to drag on the phone, two fingers to scroll the phone at the pointer, two-finger tap for a long press (menu). Press <b>Touch</b> to go back. The page buttons still work with the Chromebook mouse or touch screen.</li>
-      <li><b>Hover pointer</b>: when the mouse moves over the video, the same pointer shows on the phone screen.</li>
+      <li><b>Trackpad mode</b>: press <b>Trackpad</b> here (or Trackpad mode in the phone app). Only a cursor appears on the phone screen; the phone keeps showing its normal home screen or app. Drag one finger anywhere on the whole phone screen to move the cursor (it stays inside the phone screen, same speed in every direction, smooth). Tap the phone screen to tap the phone at the cursor (not at the finger). Hold still about half a second for a long press at the cursor, then move to drag; or tap, then touch again quickly and move to drag. Two fingers up/down scroll the phone at the cursor; a quick two-finger tap is a long press. Press <b>Touch</b> to go back. The page buttons still work with the Chromebook mouse or touch screen.</li>
+      <li><b>Hover pointer</b>: when the mouse moves over the video, the same rounded orange/white pointer shows on the phone screen (not in Trackpad mode).</li>
       <li><b>Typing</b>: keys go to the phone's focused text field. <b>Enter</b> in the Type box sends the text and then presses the app's Send button (ChatGPT, WhatsApp, Messages and other apps). Enter in an empty box sends a plain Enter. <b>Arrow keys swipe</b>; <b>Shift+Arrow</b> or arrows typed in the Type box move the caret.</li>
       <li><b>Phone clipboard</b>: the box under the controls shows the phone clipboard. <b>Refresh</b> reads it again, <b>Copy</b> copies it to the Chromebook, <b>Send to phone</b> sends the Chromebook clipboard to the phone. Android hides the clipboard from apps in the background: open Mirror Pro on the phone, then tap Refresh.</li>
       <li><b>Full</b> fullscreen, <b>Rotate L / Rotate R</b> turn the phone screen, <b>Rec</b> records the picture (no sound), <b>File</b> or dropping a file on the page sends it to the phone's Downloads folder.</li>
@@ -218,7 +217,7 @@
       <li><b>Enter</b>: send the Type box text and press the app's Send button; when the box is empty, Enter on the phone.</li>
       <li><b>Backspace / Delete / Tab</b>: Backspace / Delete / Tab on the phone.</li>
       <li><b>Ctrl+V</b>: paste text to the phone.</li>
-      <li><b>Arrow keys</b>: swipe up/down/left/right on the phone.</li>
+      <li><b>Arrow keys</b>: swipe the phone. Up scrolls down, Down scrolls up, Left scrolls right, Right scrolls left.</li>
       <li><b>Shift + Arrow</b>: move the caret in the phone's focused text field.</li>
       <li><b>Arrow keys while the Type box has focus</b>: move the caret in the phone's focused text field.</li>
       <li>While the code box or a settings control has focus, keys work on that control as usual.</li>
@@ -236,9 +235,6 @@
   <video id="qrVideo" playsinline muted></video>
   <p id="qrMsg">Point the Chromebook camera at the QR on the phone.</p>
   <button id="qrCancel">Cancel</button>
-</div>
-<div id="tpCursor" hidden>
-  <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><path d="M4.99 3.35 Q4 2.5 4 1.2 L4 15.7 Q4 17 4.98 16.15 L6.92 14.45 Q7.9 13.6 8.4 14.8 L9.9 18.4 Q10.4 19.6 11.59 19.08 L11.71 19.02 Q12.9 18.5 12.39 17.3 L10.91 13.8 Q10.4 12.6 11.7 12.6 L14.5 12.6 Q15.8 12.6 14.81 11.76 Z" fill="#FF8A1E" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>
 </div>
 <div id="hoverCursor" hidden>
   <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><path d="M4.99 3.35 Q4 2.5 4 1.2 L4 15.7 Q4 17 4.98 16.15 L6.92 14.45 Q7.9 13.6 8.4 14.8 L9.9 18.4 Q10.4 19.6 11.59 19.08 L11.71 19.02 Q12.9 18.5 12.39 17.3 L10.91 13.8 Q10.4 12.6 11.7 12.6 L14.5 12.6 Q15.8 12.6 14.81 11.76 Z" fill="#FF8A1E" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>
@@ -345,8 +341,6 @@
     if (h > ah) { h = ah; w = h * aspect; }
     screen.style.width = Math.max(1, Math.floor(w)) + "px";
     screen.style.height = Math.max(1, Math.floor(h)) + "px";
-    // Trackpad pointer: keep it inside the picture after any resize, rotation or fullscreen change.
-    if (typeof tpReclamp === "function") tpReclamp();
   }
   window.addEventListener("resize", fitScreen);
   fitScreen();
@@ -589,14 +583,13 @@
       if (linkOpen() && (bleOn || (pc && pc.connectionState === "connected"))) setStatus(connectedStatus());
       setMsg(infoMsg(msgEl.textContent === "Waiting for picture" ? "Waiting for picture" : ""));
     } else if (m.t === "tp_err") {
-      setStatus(m.m === "control_off" ? "Turn on Enable control on the phone to use Trackpad mode" : "Open Trackpad mode in the Mirror Pro app on the phone");
+      setStatus(m.m === "control_off" ? "Turn on Enable control on the phone to use Trackpad mode" : "Trackpad mode could not start on the phone");
     } else if (m.t === "touches") {
       $("sTouchNote").textContent = m.phone === false ? "(this phone doesn't allow showing its own taps; browser touches still show)" : "";
     } else if (m.t === "error" && m.m === "control_off") {
       if (!controlOff) { controlOff = true; setStatus(connectedStatus()); }
     } else if (m.t === "tp") {
       if (typeof m.on === "boolean") tpShow(m.on);
-      else tpEvent(m);
     } else if (m.t === "clip") {
       onPhoneClip(m);
     } else if (m.t === "clip_ok") {
@@ -748,7 +741,6 @@
     var c = bleCtl;
     if (!c) return;
     if (o.t === "move" && blePending > 2) return;
-    if (o.t === "tp" && o.a === "move" && blePending > 2) return;
     if (o.t === "hover" && blePending > 1) return;
     var data = new TextEncoder().encode(JSON.stringify(o));
     blePending++;
@@ -1222,229 +1214,33 @@
   }
   function touchEnd() { touchEl.className = ""; } // fades out over 0.4 s
 
-  // ---------------- trackpad mode (phone pad drives a pointer inside the phone picture) ----------------
+  // ---------------- trackpad mode (cursor on the phone screen; page only switches it) ----------------
+  // The cursor is drawn on the phone itself (overlay in the phone's control service), so it
+  // appears in the mirrored picture and the phone keeps showing its normal home screen or app.
+  // The whole phone screen is the touch surface. This page only turns the mode on or off.
 
-  var tpCursor = $("tpCursor"), tpBadge = $("tpBadge");
-  var tpOn = false, tpX = 0, tpY = 0, tpPlaced = false, tpDrag = null, tpHover = null;
-  // The pointer is 22x22 CSS px with its tip at (4, 2.5), so its box spans
-  // [tpX-4, tpX+18] x [tpY-2.5, tpY+19.5]. Clamp the whole box inside the phone picture.
-  var TP_L = 4, TP_R = 18, TP_T = 2.5, TP_B = 19.5;
-
+  var tpBadge = $("tpBadge");
+  var tpOn = false;
   function setModeUi() {
     $("modeTouch").className = "mode" + (tpOn ? "" : " on");
     $("modePad").className = "mode" + (tpOn ? " on" : "");
     if (tpOn) hoverHide();
   }
-  // Rectangle of the phone picture actually drawn on the page (object-fit: contain in video/canvas).
-  function tpPicRect() {
-    var r = (bleOn ? canvas : video).getBoundingClientRect();
-    var vw = (bleOn ? (canvas.width > 1 && canvas.width) : video.videoWidth) || (info && info.w) || r.width;
-    var vh = (bleOn ? (canvas.height > 1 && canvas.height) : video.videoHeight) || (info && info.h) || r.height;
-    if (!(vw > 0) || !(vh > 0) || !(r.width > 0) || !(r.height > 0)) {
-      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
-    }
-    var sc = Math.min(r.width / vw, r.height / vh);
-    var pw = vw * sc, ph = vh * sc;
-    var left = r.left + (r.width - pw) / 2, top = r.top + (r.height - ph) / 2;
-    return { left: left, top: top, right: left + pw, bottom: top + ph, width: pw, height: ph };
-  }
-  // Keep the pointer (center and edges) inside the picture and inside the window.
-  function tpClamp() {
-    var pr = tpPicRect();
-    var minX = Math.max(TP_L, pr.left + TP_L), maxX = Math.min(window.innerWidth - TP_R, pr.right - TP_R);
-    var minY = Math.max(TP_T, pr.top + TP_T), maxY = Math.min(window.innerHeight - TP_B, pr.bottom - TP_B);
-    tpX = minX > maxX ? pr.left + pr.width / 2 : Math.max(minX, Math.min(maxX, tpX));
-    tpY = minY > maxY ? pr.top + pr.height / 2 : Math.max(minY, Math.min(maxY, tpY));
-  }
-  // Pointer position as normalized 0..1 phone screen coordinates.
-  function tpPhoneXY() {
-    var pr = tpPicRect();
-    var x = (tpX - pr.left) / Math.max(1, pr.width);
-    var y = (tpY - pr.top) / Math.max(1, pr.height);
-    return { x: r4(Math.min(1, Math.max(0, x))), y: r4(Math.min(1, Math.max(0, y))) };
-  }
-  function tpReclamp() { if (!tpOn) return; tpClamp(); tpPlace(); }
   function tpShow(on) {
     tpOn = !!on;
-    tpCursor.hidden = !tpOn;
     tpBadge.hidden = !tpOn;
     setModeUi();
-    if (!tpOn) { tpUnhover(); tpDrag = null; return; }
-    if (!tpPlaced) {
-      var pr = tpPicRect();
-      tpX = pr.left + pr.width / 2; tpY = pr.top + pr.height / 2; tpPlaced = true;
-    }
-    tpClamp();
-    tpPlace();
+    if (tpOn) hoverHide();
   }
   $("modePad").onclick = function () {
     if (!linkOpen()) { setStatus("Connect first"); return; }
     send({ t: "tp_open" });
-    setStatus("Opening Trackpad mode on the phone");
+    setStatus("Turning on Trackpad mode on the phone");
   };
   $("modeTouch").onclick = function () {
     if (tpOn && linkOpen()) send({ t: "tp_close" });
-    setStatus(tpOn ? "Closing Trackpad mode" : "Touch mode: click the video to tap the phone");
+    setStatus(tpOn ? "Turning off Trackpad mode" : "Touch mode: click the video to tap the phone");
   };
-  function tpTarget(el) {
-    if (!el) return null;
-    if (el.closest) {
-      var c = el.closest("button, a, summary, label, input, select, textarea");
-      if (c) return c;
-    }
-    return el;
-  }
-  function tpUnhover() {
-    if (tpHover) { tpHover.classList.remove("tp-hover"); tpHover = null; }
-  }
-  function tpPlace() {
-    tpCursor.style.transform = "translate(" + Math.round(tpX - 4) + "px," + Math.round(tpY - 2.5) + "px)";
-    var el = document.elementFromPoint(tpX, tpY);
-    var t = (el && !screen.contains(el)) ? tpTarget(el) : null;
-    if (t !== tpHover) { tpUnhover(); if (t) { t.classList.add("tp-hover"); tpHover = t; } }
-  }
-  function tpOnPicture() {
-    var el = document.elementFromPoint(tpX, tpY);
-    return !!(el && screen.contains(el));
-  }
-  function tpTapFeedback() { touchAt(tpX, tpY); setTimeout(touchEnd, 150); }
-  // Page-control helpers, used only if the pointer is somehow not over the phone picture.
-  function tpSetRange(el) {
-    var r = el.getBoundingClientRect();
-    var f = Math.min(1, Math.max(0, (tpX - r.left) / Math.max(1, r.width)));
-    var min = Number(el.min) || 0, max = Number(el.max) || 100;
-    var v = Math.round(min + f * (max - min));
-    el.value = String(v);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-  }
-  function tpSetRangeCommit(el) {
-    tpSetRange(el);
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-  }
-  // Tap: over the phone picture -> tap the phone at the pointer (same tap path as Touch mode).
-  function tpClick() {
-    if (tpOnPicture()) {
-      var p = tpPhoneXY();
-      send({ t: "tap", x: p.x, y: p.y });
-      tpTapFeedback();
-      return;
-    }
-    var el = document.elementFromPoint(tpX, tpY);
-    if (!el) return;
-    el = tpTarget(el);
-    if (el.tagName === "INPUT" && el.type === "range") { tpSetRangeCommit(el); return; }
-    if (el.tagName === "SELECT") {
-      el.focus();
-      if (el.options.length > 1) {
-        el.selectedIndex = (el.selectedIndex + 1) % el.options.length;
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-      return;
-    }
-    if (el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio")) { el.click(); return; }
-    if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") { el.focus(); return; }
-    try { el.click(); } catch (e) {}
-  }
-  // Two-finger tap: over the picture -> long press (context menu) on the phone at the pointer.
-  function tpRight() {
-    if (tpOnPicture()) {
-      var p = tpPhoneXY();
-      send({ t: "long", x: p.x, y: p.y });
-      tpTapFeedback();
-      return;
-    }
-    var el = document.elementFromPoint(tpX, tpY);
-    if (!el) return;
-    el = tpTarget(el);
-    try { el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: tpX, clientY: tpY, button: 2 })); } catch (e) {}
-  }
-  // Two-finger scroll: over the picture -> scroll the phone at the pointer.
-  function tpScroll(dy) {
-    if (!dy) return;
-    if (tpOnPicture()) {
-      var p = tpPhoneXY();
-      send({ t: "scroll", x: p.x, y: p.y, dy: r4(Math.max(-0.6, Math.min(0.6, dy))) });
-      return;
-    }
-    var el = document.elementFromPoint(tpX, tpY);
-    var sc = el;
-    while (sc && sc !== document.body && sc !== document.documentElement) {
-      var st = null; try { st = getComputedStyle(sc); } catch (e) {}
-      if (st && /(auto|scroll)/.test(st.overflowY) && sc.scrollHeight > sc.clientHeight + 1) break;
-      sc = sc.parentElement;
-    }
-    var px = dy * (screen.clientHeight || window.innerHeight) * 0.9;
-    if (sc && sc !== document.body && sc !== document.documentElement) sc.scrollTop -= px;
-    else window.scrollBy(0, -px);
-  }
-  // Hold (or tap then touch again and move): start a drag on the phone at the pointer.
-  function tpDown() {
-    if (tpOnPicture()) {
-      var p = tpPhoneXY();
-      tpDrag = { kind: "phone" };
-      send({ t: "down", x: p.x, y: p.y });
-      tpTapFeedback();
-      return;
-    }
-    var el = document.elementFromPoint(tpX, tpY);
-    if (!el) { tpDrag = { kind: "none" }; return; }
-    el = tpTarget(el);
-    if (el.tagName === "INPUT" && el.type === "range") { tpDrag = { kind: "range", el: el }; tpSetRange(el); return; }
-    tpDrag = { kind: "mouse", el: el, downEl: el };
-    try { el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, clientX: tpX, clientY: tpY, button: 0 })); } catch (e) {}
-  }
-  function tpDragMove() {
-    if (!tpDrag) return;
-    if (tpDrag.kind === "phone") {
-      var p = tpPhoneXY();
-      send({ t: "move", x: p.x, y: p.y });
-      touchAt(tpX, tpY);
-      return;
-    }
-    if (tpDrag.kind === "range") { tpSetRange(tpDrag.el); return; }
-    if (tpDrag.kind === "mouse") {
-      var el = document.elementFromPoint(tpX, tpY);
-      if (el) { try { el.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: tpX, clientY: tpY, button: 0 })); } catch (e) {} }
-    }
-  }
-  function tpUp() {
-    if (!tpDrag) return;
-    var d = tpDrag; tpDrag = null;
-    if (d.kind === "phone") {
-      var p = tpPhoneXY();
-      send({ t: "up", x: p.x, y: p.y });
-      tpTapFeedback();
-      return;
-    }
-    if (d.kind === "range") { d.el.dispatchEvent(new Event("change", { bubbles: true })); }
-    else if (d.kind === "mouse") {
-      var el = document.elementFromPoint(tpX, tpY);
-      if (el) {
-        try { el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, clientX: tpX, clientY: tpY, button: 0 })); } catch (e) {}
-        if (el === d.downEl) { try { el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: tpX, clientY: tpY, button: 0 })); } catch (e) {} }
-      }
-    }
-  }
-  function tpEvent(m) {
-    if (!tpOn) tpShow(true);
-    var a = m.a;
-    if (a === "move") {
-      // dx and dy arrive in the same unit (phone pad width). Scale BOTH axes by the picture width,
-      // so the pointer moves the same page distance per finger distance in every direction.
-      var pr = tpPicRect();
-      var k = Math.max(1, pr.width);
-      tpX += (m.dx || 0) * k;
-      tpY += (m.dy || 0) * k;
-      tpClamp();
-      tpPlace();
-      if (tpDrag) tpDragMove();
-    } else if (a === "click") tpClick();
-    else if (a === "right") tpRight();
-    else if (a === "down") tpDown();
-    else if (a === "up") tpUp();
-    else if (a === "scroll") tpScroll(m.dy || 0);
-  }
-  window.addEventListener("resize", tpReclamp);
 
   // ---------------- input mapping ----------------
 
@@ -1489,6 +1285,91 @@
     }, LONG_MS);
   });
 
+  screen.addEventListener("pointermove", function (e) {
+    if (!ptr || e.pointerId !== ptr.id) return;
+    e.preventDefault();
+    touchAt(e.clientX, e.clientY);
+    if (ptr.mode === "pending" && Math.hypot(e.clientX - ptr.sx, e.clientY - ptr.sy) > DRAG_PX) {
+      clearTimeout(ptr.timer);
+      ptr.mode = "drag";
+      send({ t: "down", x: r4(ptr.start.x), y: r4(ptr.start.y) });
+    }
+    if (ptr.mode !== "drag") return;
+    var p = norm(e.clientX, e.clientY);
+    var now = performance.now();
+    if (now - ptr.lastMove >= moveMs()) {
+      ptr.lastMove = now; ptr.pendingMove = null;
+      send({ t: "move", x: r4(p.x), y: r4(p.y) });
+    } else {
+      ptr.pendingMove = p;
+      if (!ptr.moveTimer) {
+        var cur = ptr;
+        cur.moveTimer = setTimeout(function () {
+          cur.moveTimer = null;
+          if (ptr === cur && cur.pendingMove) {
+            cur.lastMove = performance.now();
+            send({ t: "move", x: r4(cur.pendingMove.x), y: r4(cur.pendingMove.y) });
+            cur.pendingMove = null;
+          }
+        }, moveMs());
+      }
+    }
+  });
+
+  function endPointer(e, cancelled) {
+    if (!ptr || e.pointerId !== ptr.id) return;
+    clearTimeout(ptr.timer); clearTimeout(ptr.moveTimer);
+    touchEnd();
+    var p = norm(e.clientX, e.clientY);
+    if (ptr.mode === "pending" && !cancelled) send({ t: "tap", x: r4(ptr.start.x), y: r4(ptr.start.y) });
+    else if (ptr.mode === "drag") send({ t: "up", x: r4(p.x), y: r4(p.y) });
+    ptr = null;
+  }
+  screen.addEventListener("pointerup", function (e) { endPointer(e, false); });
+  screen.addEventListener("pointercancel", function (e) { endPointer(e, true); });
+  screen.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+
+  // ---------------- hover pointer (mirror the mouse onto the phone screen) ----------------
+
+  var hoverEl = $("hoverCursor");
+  var hoverOn = false, hoverIdle = null, hoverPending = null, hoverRaf = 0, hoverSentOnce = false;
+  function hoverHide() {
+    if (hoverRaf) { cancelAnimationFrame(hoverRaf); hoverRaf = 0; }
+    if (hoverIdle) { clearTimeout(hoverIdle); hoverIdle = null; }
+    hoverPending = null;
+    hoverSentOnce = false;
+    if (hoverEl) hoverEl.hidden = true;
+    screen.classList.remove("hovering");
+    if (hoverOn) { hoverOn = false; if (linkOpen()) send({ t: "hover", on: false }); }
+  }
+  function hoverFlush() {
+    hoverRaf = 0;
+    if (!hoverOn || !hoverPending) return;
+    send({ t: "hover", x: hoverPending.x, y: hoverPending.y });
+    hoverPending = null;
+  }
+  function hoverShowAt(clientX, clientY) {
+    if (tpOn || !linkOpen()) { hoverHide(); return; }
+    var p = norm(clientX, clientY);
+    if (!p.inside) { hoverHide(); return; }
+    hoverEl.hidden = false;
+    hoverEl.style.transform = "translate(" + Math.round(clientX - 4) + "px," + Math.round(clientY - 2.5) + "px)";
+    screen.classList.add("hovering");
+    hoverOn = true;
+    var pt = { x: r4(p.x), y: r4(p.y) };
+    if (!hoverSentOnce) {
+      // First move after entering the picture: show the pointer on the phone right away.
+      hoverSentOnce = true;
+      hoverPending = null;
+      send({ t: "hover", x: pt.x, y: pt.y });
+    } else {
+      // Later moves: coalesce to one message per animation frame (the last position wins).
+      hoverPending = pt;
+      if (!hoverRaf) hoverRaf = requestAnimationFrame(hoverFlush);
+    }
+    if (hoverIdle) clearTimeout(hoverIdle);
+    hoverIdle = setTimeout(function () { hoverIdle = null; hoverHide(); }, 400);
+  }
   screen.addEventListener("pointermove", function (e) {
     if (!ptr || e.pointerId !== ptr.id) return;
     e.preventDefault();
@@ -1622,10 +1503,12 @@
   function inField(t) { return t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable); }
   function arrowSwipe(k) {
     var x1 = 0.5, y1 = 0.5, x2 = 0.5, y2 = 0.5;
-    if (k === "ArrowUp") { y1 = 0.72; y2 = 0.28; }
-    else if (k === "ArrowDown") { y1 = 0.28; y2 = 0.72; }
-    else if (k === "ArrowLeft") { x1 = 0.75; x2 = 0.25; }
-    else if (k === "ArrowRight") { x1 = 0.25; x2 = 0.75; }
+    // Arrow keys scroll the phone like a scroll wheel. Nathan asked for this direction:
+    // Up scrolls down, Down scrolls up, Left scrolls right, Right scrolls left.
+    if (k === "ArrowUp") { y1 = 0.28; y2 = 0.72; }
+    else if (k === "ArrowDown") { y1 = 0.72; y2 = 0.28; }
+    else if (k === "ArrowLeft") { x1 = 0.25; x2 = 0.75; }
+    else if (k === "ArrowRight") { x1 = 0.75; x2 = 0.25; }
     send({ t: "swipe", x1: x1, y1: y1, x2: x2, y2: y2, ms: SWIPE_MS });
     var a = denorm(x1, y1), b = denorm(x2, y2);
     touchAt(a.x, a.y);

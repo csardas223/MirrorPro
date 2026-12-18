@@ -4,9 +4,11 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Path
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -14,6 +16,8 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Display
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONObject
@@ -24,9 +28,52 @@ import org.json.JSONObject
  */
 class ControlService : AccessibilityService() {
 
+    /** Real display rectangle and the safe area inside system bars and cutouts (px). */
+    data class DisplayGeometry(val w: Int, val h: Int, val safeLeft: Int, val safeTop: Int, val safeRight: Int, val safeBottom: Int)
+
     companion object {
         @Volatile var instance: ControlService? = null
             private set
+
+        /** True while Trackpad mode is on (cursor on the phone screen). */
+        @Volatile var trackpadOn = false
+            private set
+
+        /** Turn Trackpad mode on or off. Any thread. */
+        fun setTrackpadMode(on: Boolean) {
+            val svc = instance
+            if (svc == null) {
+                trackpadOn = false
+                try { MirrorService.trackpad(false) } catch (_: Throwable) {}
+                return
+            }
+            svc.main.post { svc.applyTrackpad(on) }
+        }
+
+        /** Display size plus the safe rectangle (without status/navigation bars and cutouts). */
+        fun displayGeometry(ctx: Context): DisplayGeometry {
+            val (w, h) = displaySize(ctx)
+            var l = 0
+            var t = 0
+            var r = w
+            var b = h
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    val wm = ctx.getSystemService(WindowManager::class.java)
+                    val ins = wm.maximumWindowMetrics.windowInsets
+                        .getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                    val nl = ins.left.coerceAtLeast(0)
+                    val nt = ins.top.coerceAtLeast(0)
+                    val nr = ins.right.coerceAtLeast(0)
+                    val nb = ins.bottom.coerceAtLeast(0)
+                    if (w - nl - nr > w / 2 && h - nt - nb > h / 2) {
+                        l = nl; t = nt; r = w - nr; b = h - nb
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            return DisplayGeometry(w, h, l, t, r, b)
+        }
 
         fun isEnabled(ctx: Context): Boolean {
             val want = ComponentName(ctx, ControlService::class.java).flattenToString()
@@ -53,6 +100,9 @@ class ControlService : AccessibilityService() {
     // Hover pointer overlay (shown on the phone while the Chromebook mouse is over the picture).
     private var hoverOverlay: HoverOverlay? = null
     private val hideHoverRunnable = Runnable { hoverOverlay?.hide() }
+
+    // Trackpad mode overlay: cursor on the phone's own screen, whole screen is the touch surface.
+    private var trackpadOverlay: TrackpadOverlay? = null
 
     // Drag state (continued strokes).
     private var dragStroke: GestureDescription.StrokeDescription? = null
@@ -86,6 +136,10 @@ class ControlService : AccessibilityService() {
         try { main.removeCallbacks(hideHoverRunnable) } catch (_: Throwable) {}
         try { hoverOverlay?.destroy() } catch (_: Throwable) {}
         hoverOverlay = null
+        trackpadOn = false
+        try { trackpadOverlay?.destroy() } catch (_: Throwable) {}
+        trackpadOverlay = null
+        try { MirrorService.trackpad(false) } catch (_: Throwable) {}
     }
 
     /** Hide the hover pointer now (called when mirroring stops). Any thread. */
@@ -94,6 +148,59 @@ class ControlService : AccessibilityService() {
             main.removeCallbacks(hideHoverRunnable)
             hoverOverlay?.hide()
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        main.post {
+            try { hoverOverlay?.refreshSize() } catch (_: Throwable) {}
+            try { trackpadOverlay?.refresh() } catch (_: Throwable) {}
+        }
+    }
+
+    /** Show or hide the Trackpad mode cursor overlay. Main thread. */
+    private fun applyTrackpad(on: Boolean) {
+        if (on) {
+            if (trackpadOn) {
+                trackpadOverlay?.show()
+                return
+            }
+            val ov = trackpadOverlay ?: TrackpadOverlay(this).also { trackpadOverlay = it }
+            if (!ov.show()) {
+                trackpadOn = false
+                AppState.setStatus("Trackpad mode could not start (overlay blocked)")
+                try { MirrorService.trackpad(false) } catch (_: Throwable) {}
+                return
+            }
+            trackpadOn = true
+            main.removeCallbacks(hideHoverRunnable)
+            hoverOverlay?.hide()
+            try { MirrorService.trackpad(true) } catch (_: Throwable) {}
+        } else {
+            trackpadOn = false
+            trackpadOverlay?.hide()
+            try { MirrorService.trackpad(false) } catch (_: Throwable) {}
+        }
+        AppState.setStatus(AppState.status) // refresh the Trackpad mode button text in the app
+    }
+
+    // ---- gestures at the Trackpad cursor (called by TrackpadOverlay on the main thread) ----
+
+    fun tapAt(x: Float, y: Float) { stroke(line(x, y, x, y), 60) }
+
+    fun longPressAt(x: Float, y: Float) { stroke(line(x, y, x, y), 650) }
+
+    fun dragDownAt(x: Float, y: Float) { dragDown(x, y) }
+
+    fun dragMoveAt(x: Float, y: Float) { dragMove(x, y, false) }
+
+    fun dragUpAt(x: Float, y: Float) { dragMove(x, y, true) }
+
+    /** Two-finger scroll: dyPx > 0 means the fingers moved down, so the swipe goes down too. */
+    fun scrollAt(x: Float, y: Float, dyPx: Float) {
+        val (_, h) = displaySize(this)
+        val y2 = (y + dyPx).coerceIn(1f, h - 2f)
+        if (kotlin.math.abs(y2 - y) >= 4f) stroke(line(x, y, x, y2), 160)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -139,6 +246,7 @@ class ControlService : AccessibilityService() {
             "text" -> typeText(m.optString("s"))
             "ime" -> typeText(m.optString("s"))
             "hover" -> {
+                if (trackpadOn) return
                 val ov = hoverOverlay ?: HoverOverlay(this).also { hoverOverlay = it }
                 if (m.optBoolean("on", true)) {
                     ov.show(m.optDouble("x", 0.5).toFloat(), m.optDouble("y", 0.5).toFloat())

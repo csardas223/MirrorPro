@@ -116,8 +116,15 @@ class MainActivity : Activity() {
         trackpadButton = Button(this).apply {
             text = "Trackpad mode"
             setOnClickListener {
-                if (AppState.running) startActivity(Intent(this@MainActivity, TrackpadActivity::class.java))
-                else statusView.text = "Status: Start mirroring first"
+                if (!AppState.running) {
+                    AppState.setStatus("Start mirroring first")
+                } else if (!ControlService.isEnabled(this@MainActivity)) {
+                    AppState.setStatus("Enable control first. Trackpad mode needs it.")
+                } else {
+                    // Only a cursor appears on the phone screen; the phone keeps its normal UI.
+                    ControlService.setTrackpadMode(!ControlService.trackpadOn)
+                }
+                refresh()
             }
         }
         col.addView(trackpadButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
@@ -268,6 +275,7 @@ class MainActivity : Activity() {
         dimBox.isEnabled = !running
         autoBox.isEnabled = !running
         trackpadButton.isEnabled = running
+        trackpadButton.text = if (ControlService.trackpadOn) "Trackpad mode: ON" else "Trackpad mode"
         resumeButton.visibility = if (running && AppState.paused) android.view.View.VISIBLE else android.view.View.GONE
         statusView.text = "Status: " + AppState.status
         val enabled = ControlService.isEnabled(this)

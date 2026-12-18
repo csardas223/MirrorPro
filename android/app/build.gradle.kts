@@ -50,4 +50,5 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // QR pairing: only the QR encoder is used (a few hundred KB).
     implementation("com.google.zxing:core:3.5.3")
+    testImplementation("junit:junit:4.13.2")
 }

@@ -52,13 +52,6 @@
             android:foregroundServiceType="mediaProjection|connectedDevice" />
 
         <activity
-            android:name=".TrackpadActivity"
-            android:exported="false"
-            android:launchMode="singleTop"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density"
-            android:label="@string/trackpad_label" />
-
-        <activity
             android:name=".ResumeActivity"
             android:exported="false"
             android:excludeFromRecents="true"
