@@ -17,6 +17,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
@@ -41,6 +42,12 @@ class MainActivity : Activity() {
     private lateinit var resumeButton: Button
     private lateinit var trackpadButton: Button
     private lateinit var qrView: ImageView
+    private lateinit var updateCurrent: TextView
+    private lateinit var updateState: TextView
+    private lateinit var updateProgress: ProgressBar
+    private lateinit var updateButton: Button
+    private lateinit var updateCheckButton: Button
+    private var updater: Updater? = null
     private var qrCode = ""
     private var autoStartPending = false
     private var writeAsked = false
@@ -118,6 +125,35 @@ class MainActivity : Activity() {
         statusView = TextView(this).apply { setPadding(0, dp(8), 0, dp(16)) }
         col.addView(statusView)
 
+        // In-app update: current version, new version when there is one, Update button, progress.
+        col.addView(label("App update").apply { setPadding(0, dp(4), 0, 0) })
+        updateCurrent = TextView(this).apply { text = "Installed version: " + appVersionName() }
+        col.addView(updateCurrent)
+        updateState = TextView(this).apply { text = "Checking for updates..." }
+        col.addView(updateState)
+        updateProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = android.view.View.GONE
+        }
+        col.addView(updateProgress, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        val updateRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        updateCheckButton = Button(this).apply {
+            text = "Check for updates"
+            setOnClickListener { updater?.check() }
+        }
+        updateButton = Button(this).apply {
+            text = "Update"
+            visibility = android.view.View.GONE
+            setOnClickListener { updater?.startUpdate() }
+        }
+        updateRow.addView(updateCheckButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        updateRow.addView(updateButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        col.addView(updateRow)
+        col.addView(label("The update downloads and installs inside the app. Mirroring stops while it installs; start it again after the update.").apply {
+            textSize = 12f
+            setPadding(0, dp(4), 0, dp(8))
+        })
+
         controlButton = Button(this).apply {
             text = "Enable control"
             setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
@@ -148,8 +184,41 @@ class MainActivity : Activity() {
             ScreenRotate.restore(this)
             ShowTaps.restore(this)
         }
+        updater = Updater(this, object : Updater.Listener {
+            override fun onState(state: Int, message: String, remoteName: String?, remoteCode: Long?) {
+                updateState.text = message
+                updateCurrent.text = "Installed version: " + (updater?.currentName ?: appVersionName())
+                val hasUpdate = state == Updater.AVAILABLE || state == Updater.NEED_PERMISSION ||
+                    (state == Updater.ERROR && updater?.updateAvailable() == true)
+                updateButton.visibility = if (hasUpdate) android.view.View.VISIBLE else android.view.View.GONE
+                val busyState = state == Updater.CHECKING || state == Updater.DOWNLOADING || state == Updater.READY_TO_INSTALL
+                updateButton.isEnabled = !busyState && (state != Updater.NEED_PERMISSION || updater?.updateAvailable() == true)
+                updateCheckButton.isEnabled = state != Updater.CHECKING && state != Updater.DOWNLOADING
+                if (state == Updater.CHECKING) { updateProgress.visibility = android.view.View.GONE; updateProgress.progress = 0 }
+                if (state == Updater.DOWNLOADING) updateProgress.visibility = android.view.View.VISIBLE
+                if (state == Updater.UP_TO_DATE || state == Updater.ERROR || state == Updater.INSTALLED ||
+                    state == Updater.READY_TO_INSTALL || state == Updater.NEED_PERMISSION) updateProgress.visibility = android.view.View.GONE
+            }
+
+            override fun onProgress(percent: Int, message: String) {
+                updateProgress.visibility = android.view.View.VISIBLE
+                updateProgress.progress = percent
+                updateState.text = message
+                updateCheckButton.isEnabled = false
+                updateButton.isEnabled = false
+            }
+        })
+        updater?.check()
         // Opening the app starts mirroring by itself: one tap on the system screen-capture prompt.
         autoStartPending = savedInstanceState == null && !AppState.running && prefs().getBoolean("autostart", true)
+    }
+
+    private fun appVersionName(): String {
+        return try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+        } catch (_: Throwable) {
+            "?"
+        }
     }
 
     private fun prefs() = getSharedPreferences("mirrorpro", MODE_PRIVATE)
@@ -160,6 +229,7 @@ class MainActivity : Activity() {
         super.onResume()
         AppState.addListener(listener)
         refresh()
+        updater?.onResume()
         if (autoStartPending) {
             autoStartPending = false
             window.decorView.post {
@@ -175,6 +245,12 @@ class MainActivity : Activity() {
     override fun onPause() {
         AppState.removeListener(listener)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        updater?.destroy()
+        updater = null
+        super.onDestroy()
     }
 
     private fun refresh() {

@@ -3,10 +3,11 @@ name: Android
 on:
   push:
     branches: [main]
-    # The workflow commits the built APK into docs/ with "[skip ci]"; ignoring that path
-    # (plus the skip-ci marker) keeps the build from retriggering itself in a loop.
+    # The workflow commits the built APK and version.json into docs/ with "[skip ci]"; ignoring
+    # those paths (plus the skip-ci marker) keeps the build from retriggering itself in a loop.
     paths-ignore:
       - 'docs/MirrorPro.apk'
+      - 'docs/version.json'
   workflow_dispatch:
 
 permissions:
@@ -53,16 +54,30 @@ jobs:
           files: MirrorPro.apk
 
       # Host the APK on the site itself (GitHub Pages serves docs/), so the page can
-      # offer a direct "Download APK" button instead of a releases link.
-      - name: Copy APK into the site
+      # offer a direct "Download APK" button instead of a releases link, and write the
+      # small version.json the app reads for its in-app update check.
+      - name: Publish APK and version file to the site
         run: |
           cp MirrorPro.apk docs/MirrorPro.apk
+          python3 - <<'EOF'
+          import json
+          meta = json.load(open("android/app/build/outputs/apk/release/output-metadata.json"))
+          el = meta["elements"][0]
+          v = {
+              "versionName": el["versionName"],
+              "versionCode": int(el["versionCode"]),
+              "apk": "MirrorPro.apk",
+              "url": "https://csardas223.github.io/MirrorPro/MirrorPro.apk",
+          }
+          open("docs/version.json", "w").write(json.dumps(v, indent=2) + "\n")
+          print(open("docs/version.json").read())
+          EOF
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f docs/MirrorPro.apk
+          git add -f docs/MirrorPro.apk docs/version.json
           if git diff --cached --quiet; then
-            echo "Site APK already up to date"
+            echo "Site APK and version file already up to date"
           else
-            git commit -m "Update site APK [skip ci]"
+            git commit -m "Update site APK and version [skip ci]"
             git push origin HEAD:main || (git pull --rebase --autostash origin main && git push origin HEAD:main)
           fi

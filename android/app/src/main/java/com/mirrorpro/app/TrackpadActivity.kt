@@ -23,13 +23,21 @@ import org.json.JSONObject
 import kotlin.math.abs
 
 /**
- * Trackpad mode: the phone's screen becomes a touch pad for the Chromebook page. Touches are
- * sent as {t:"tp"} JSON over the running link (Wi-Fi data channel or Bluetooth INFO notify):
- *   move (relative dx, dy), click, right, scroll (dy), down/move/up (drag).
- * The browser moves a cursor and clicks the real page controls.
+ * Trackpad mode: the phone's screen becomes a touch pad for the phone picture on the page.
+ * Touches are sent as {t:"tp"} JSON over the running link (Wi-Fi data channel or Bluetooth INFO
+ * notify): move (relative dx, dy), click, right, scroll (dy), down/move/up (drag).
+ * The browser clamps its pointer inside the phone picture and maps it to phone screen
+ * coordinates, so a tap taps the phone at the pointer, a drag drags on the phone and a
+ * two-finger scroll scrolls the phone at the pointer.
  *
- * One finger: move, tap = click, hold ~0.5 s = drag, tap then quick second touch + move = drag.
- * Two fingers: scroll; quick two-finger tap = right-click. Exit returns to the app.
+ * Speed: dx and dy are both fractions of the pad's WIDTH (one common scale for both axes), so
+ * the same finger distance moves the pointer the same distance in every direction. The pad is
+ * portrait (small width, large height), so dividing dy by the height would make vertical moves
+ * much slower. Scroll uses the same width unit.
+ *
+ * One finger: move, tap = tap the phone at the pointer, hold ~0.5 s = drag, tap then quick
+ * second touch + move = drag. Two fingers: scroll the phone; quick two-finger tap = long press
+ * (context menu) on the phone. Exit returns to the app.
  */
 class TrackpadActivity : Activity() {
     private var active = false
@@ -201,7 +209,7 @@ class TrackpadActivity : Activity() {
                             val ax = (e.getX(p0) + e.getX(p1)) / 2f
                             val ay = (e.getY(p0) + e.getY(p1)) / 2f
                             if (!twoMoved && (abs(ax - twoStartX) > slop || abs(ay - twoStartY) > slop)) twoMoved = true
-                            accScroll += (ay - twoLastY) / h
+                            accScroll += (ay - twoLastY) / w // width unit, same as move
                             twoLastY = ay
                             if (now - lastSend >= 16L && abs(accScroll) > 0.0001f) {
                                 send("scroll", JSONObject().put("dy", r4(accScroll)))
@@ -224,8 +232,9 @@ class TrackpadActivity : Activity() {
                         }
                     }
                     if (mode == MOVE || mode == DRAG) {
+                        // Same divisor (pad width) for both axes: equal pointer speed up/down and left/right.
                         accX += (x - lastX) / w
-                        accY += (y - lastY) / h
+                        accY += (y - lastY) / w
                         if (now - lastSend >= 16L && (abs(accX) > 0.0001f || abs(accY) > 0.0001f)) {
                             send("move", JSONObject().put("dx", r4(accX)).put("dy", r4(accY)))
                             accX = 0f
