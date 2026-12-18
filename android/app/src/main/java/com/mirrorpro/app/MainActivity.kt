@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -29,6 +30,10 @@ class MainActivity : Activity() {
     private lateinit var modeGroup: RadioGroup
     private lateinit var wifiRadio: RadioButton
     private lateinit var bleRadio: RadioButton
+    private lateinit var dimBox: CheckBox
+    private lateinit var resumeButton: Button
+    private var writeAsked = false
+    private var batteryAsked = false
     private val listener: () -> Unit = { refresh() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,8 +71,20 @@ class MainActivity : Activity() {
         }
         col.addView(modeGroup)
 
-        startButton = Button(this).apply { setOnClickListener { onStartStop() } }
+        dimBox = CheckBox(this).apply {
+            text = "Dim screen while mirroring"
+            isChecked = prefs().getBoolean("dim", true)
+            setOnCheckedChangeListener { _, on -> prefs().edit().putBoolean("dim", on).apply() }
+        }
+        col.addView(dimBox)
+
+        startButton = Button(this).apply { setOnClickListener { writeAsked = false; onStartStop() } }
         col.addView(startButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(16) })
+        resumeButton = Button(this).apply {
+            text = "Resume"
+            setOnClickListener { askForCapture(REQ_RESUME) }
+        }
+        col.addView(resumeButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         statusView = TextView(this).apply { setPadding(0, dp(8), 0, dp(16)) }
         col.addView(statusView)
@@ -95,7 +112,12 @@ class MainActivity : Activity() {
         col.addView(label("On the Chromebook open " + getString(R.string.web_url)).apply { setPadding(0, dp(24), 0, 0) })
 
         setContentView(ScrollView(this).apply { addView(col) })
-        if (!AppState.running) restoreName(this) // in case a Bluetooth session was killed mid-way
+        if (!AppState.running) {
+            // In case a session was killed mid-way.
+            restoreName(this)
+            ScreenDim.restore(this)
+            ShowTaps.restore(this)
+        }
     }
 
     private fun prefs() = getSharedPreferences("mirrorpro", MODE_PRIVATE)
@@ -120,6 +142,8 @@ class MainActivity : Activity() {
         newCodeButton.isEnabled = !running
         wifiRadio.isEnabled = !running
         bleRadio.isEnabled = !running
+        dimBox.isEnabled = !running
+        resumeButton.visibility = if (running && AppState.paused) android.view.View.VISIBLE else android.view.View.GONE
         statusView.text = "Status: " + AppState.status
         val enabled = ControlService.isEnabled(this)
         controlButton.text = if (enabled) "Control enabled" else "Enable control"
@@ -140,6 +164,27 @@ class MainActivity : Activity() {
                 if (need.isNotEmpty()) { requestPermissions(need.toTypedArray(), REQ_BT); return }
             }
             if (!bluetoothOn()) { askBluetoothOn(); return }
+        }
+        if (dimBox.isChecked && !ScreenDim.canWrite(this) && !writeAsked) {
+            // Dimming needs "Modify system settings"; without it mirroring still works, undimmed.
+            writeAsked = true
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")), REQ_WRITE)
+                return
+            } catch (_: Throwable) {}
+        }
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        if (!batteryAsked && pm != null && !pm.isIgnoringBatteryOptimizations(packageName)) {
+            // Keeps the service and the Bluetooth / Wi-Fi link alive with the screen off.
+            batteryAsked = true
+            try {
+                @android.annotation.SuppressLint("BatteryLife")
+                val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+                @Suppress("DEPRECATION")
+                startActivityForResult(i, REQ_BATTERY)
+                return
+            } catch (_: Throwable) {}
         }
         askNotifThenCapture()
     }
@@ -180,10 +225,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun askForCapture() {
+    private fun askForCapture(req: Int = REQ_CAPTURE) {
         val mpm = getSystemService(MediaProjectionManager::class.java)
         @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+        startActivityForResult(mpm.createScreenCaptureIntent(), req)
     }
 
     @Deprecated("Deprecated in Java")
@@ -192,6 +237,18 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_BT_ON) {
             if (bluetoothOn()) askNotifThenCapture() else statusView.text = "Status: Bluetooth is off"
+            return
+        }
+        if (requestCode == REQ_WRITE || requestCode == REQ_BATTERY) {
+            if (!AppState.running) onStartStop()
+            return
+        }
+        if (requestCode == REQ_RESUME) {
+            if (resultCode == RESULT_OK && data != null && AppState.running) {
+                startForegroundService(
+                    Intent(this, MirrorService::class.java).setAction(MirrorService.ACTION_RESUME).putExtra(MirrorService.EXTRA_DATA, data)
+                )
+            }
             return
         }
         if (requestCode != REQ_CAPTURE) return
@@ -213,5 +270,8 @@ class MainActivity : Activity() {
         private const val REQ_CAPTURE = 11
         private const val REQ_BT = 12
         private const val REQ_BT_ON = 13
+        private const val REQ_WRITE = 14
+        private const val REQ_BATTERY = 15
+        private const val REQ_RESUME = 16
     }
 }

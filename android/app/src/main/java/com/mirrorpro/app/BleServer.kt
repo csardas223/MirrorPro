@@ -102,6 +102,12 @@ class BleServer(
     private var minFrameMs = 100L   // fps cap (10 fps)
     private var auto = false
 
+    /** A new capture replaced the old one (resume after a pause): ask it for a frame. Any thread. */
+    fun captureRestarted() = handler.post {
+        requested = false
+        pump()
+    }
+
     /** Browser settings: JPEG quality 10..95, fps cap 1..30, adaptive step-down on/off. Any thread. */
     fun configure(q: Int, fps: Int, autoAdjust: Boolean) = handler.post {
         quality = q.coerceIn(10, 95)

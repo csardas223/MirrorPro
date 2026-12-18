@@ -116,6 +116,7 @@ class ControlService : AccessibilityService() {
             "up" -> { val (x, y) = px(m, "x", "y"); dragMove(x, y, true) }
             "key" -> key(m.optString("k"))
             "text" -> typeText(m.optString("s"))
+            "ime" -> typeText(m.optString("s"))
         }
     }
 
@@ -197,40 +198,101 @@ class ControlService : AccessibilityService() {
             "lock" -> performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
             "power_dialog" -> performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
             "screenshot" -> performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
-            "enter" -> focusedEditable()?.let {
-                if (android.os.Build.VERSION.SDK_INT >= 30) {
-                    it.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            "enter" -> focusedEditable()?.let { n ->
+                // Multi-line fields get a newline; single-line ones get the keyboard's action (search, send, go).
+                if (n.isMultiLine) typeText("\n")
+                else if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
                 }
             }
-            "backspace" -> focusedEditable()?.let { n ->
-                val cur = currentText(n)
-                if (cur.isNotEmpty()) setText(n, cur.substring(0, cur.length - 1))
+            "space" -> typeText(" ")
+            "tab" -> focusedEditable()?.let { n ->
+                if (n.isMultiLine) typeText("\t")
+                else n.focusSearch(android.view.View.FOCUS_FORWARD)?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            }
+            "backspace" -> deleteChar(before = true)
+            "del" -> deleteChar(before = false)
+            "arrow_left" -> moveCursor(-1)
+            "arrow_right" -> moveCursor(1)
+            "arrow_up", "arrow_down" -> focusedEditable()?.let { n ->
+                val args = Bundle()
+                args.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT, AccessibilityNodeInfo.MOVEMENT_GRANULARITY_LINE)
+                args.putBoolean(AccessibilityNodeInfo.ACTION_ARGUMENT_EXTEND_SELECTION_BOOLEAN, false)
+                n.performAction(
+                    if (k == "arrow_up") AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY
+                    else AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY, args
+                )
             }
         }
+    }
+
+    /** Selection of an editable node, clamped to its text; (len, len) when unknown. */
+    private fun selection(n: AccessibilityNodeInfo, len: Int): Pair<Int, Int> {
+        var a = n.textSelectionStart
+        var b = n.textSelectionEnd
+        if (a < 0 || b < 0) { a = len; b = len }
+        a = a.coerceIn(0, len); b = b.coerceIn(0, len)
+        return Pair(minOf(a, b), maxOf(a, b))
+    }
+
+    private fun deleteChar(before: Boolean) {
+        val n = focusedEditable() ?: return
+        val cur = currentText(n)
+        val (a, b) = selection(n, cur.length)
+        if (a != b) { setText(n, cur.removeRange(a, b), a); return }
+        if (before && a > 0) {
+            val from = Character.offsetByCodePoints(cur, a, -1)
+            setText(n, cur.removeRange(from, a), from)
+        } else if (!before && a < cur.length) {
+            val to = Character.offsetByCodePoints(cur, a, 1)
+            setText(n, cur.removeRange(a, to), a)
+        }
+    }
+
+    private fun moveCursor(d: Int) {
+        val n = focusedEditable() ?: return
+        val cur = currentText(n)
+        val (a, b) = selection(n, cur.length)
+        val pos = when {
+            a != b -> if (d < 0) a else b
+            d < 0 && a > 0 -> Character.offsetByCodePoints(cur, a, -1)
+            d > 0 && a < cur.length -> Character.offsetByCodePoints(cur, a, 1)
+            else -> a
+        }
+        select(n, pos)
     }
 
     private fun focusedEditable(): AccessibilityNodeInfo? {
         val n = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        return if (n != null && n.isEditable) n else null
+        if (n == null || !n.isEditable) return null
+        n.refresh() // fresh text and cursor even when keys arrive quickly
+        return n
     }
 
     private fun currentText(n: AccessibilityNodeInfo): String =
         if (n.isShowingHintText) "" else (n.text?.toString() ?: "")
 
-    private fun setText(n: AccessibilityNodeInfo, s: String) {
+    private fun setText(n: AccessibilityNodeInfo, s: String, cursor: Int = s.length) {
         val args = Bundle()
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, s)
         n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        select(n, cursor.coerceIn(0, s.length))
+    }
+
+    private fun select(n: AccessibilityNodeInfo, pos: Int) {
         val sel = Bundle()
-        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, s.length)
-        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, s.length)
+        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, pos)
+        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, pos)
         n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel)
     }
 
+    /** Insert at the cursor (replacing any selection) in the focused field. */
     private fun typeText(s: String) {
         if (s.isEmpty()) return
         val n = focusedEditable() ?: return
-        setText(n, currentText(n) + s)
+        val cur = currentText(n)
+        val (a, b) = selection(n, cur.length)
+        setText(n, cur.substring(0, a) + s + cur.substring(b), a + s.length)
     }
 }

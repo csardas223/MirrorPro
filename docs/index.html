@@ -20,9 +20,14 @@
   #canvas[hidden], #video[hidden] { display: none; }
   #msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
          text-align: center; padding: 16px; color: #ccc; pointer-events: none; }
+  #screen:focus { outline: none; }
   #bar { display: flex; justify-content: center; gap: 6px; flex-wrap: wrap; }
   #text { width: 14em; }
   details { margin-top: 14px; }
+  #touch { position: absolute; width: 28px; height: 28px; margin: -14px 0 0 -14px; border-radius: 50%;
+           background: rgba(255,255,255,0.45); border: 1px solid rgba(0,0,0,0.5); pointer-events: none;
+           opacity: 0; transition: opacity 0.4s; }
+  #touch.on { opacity: 1; transition: none; }
   .linkbtn { background: none; border: none; padding: 0; color: LinkText; text-decoration: underline; cursor: pointer; font: inherit; }
 </style>
 </head>
@@ -46,12 +51,14 @@
   <p><label>Quality <input id="sQ" type="range" min="10" max="95" step="1"></label> <span id="sQv"></span></p>
   <p><label>Max fps <input id="sFps" type="range" min="1" max="30" step="1"></label> <span id="sFpsv"></span></p>
   <p><label><input id="sAuto" type="checkbox"> Auto-adjust</label></p>
+  <p><label><input id="sTouch" type="checkbox"> Show touches</label> <span id="sTouchNote"></span></p>
 </div>
 
 <div id="stage">
-  <div id="screen">
+  <div id="screen" tabindex="0">
     <video id="video" autoplay playsinline muted></video>
     <canvas id="canvas" hidden></canvas>
+    <div id="touch"></div>
     <div id="msg">Start Mirror Pro on the phone and enter its code.</div>
   </div>
 </div>
@@ -63,7 +70,7 @@
   <button data-k="notifications">Notif</button>
   <button data-k="lock">Lock</button>
   <button data-k="screenshot">Shot</button>
-  <input id="text" placeholder="Type to phone" autocomplete="off">
+  <label for="text">paste</label> <input id="text" placeholder="long text or IME" autocomplete="off">
   <button id="send">Send</button>
 </div>
 
@@ -76,8 +83,9 @@
     <li>Tap Enable control and turn on "Mirror Pro control". On Samsung, if the switch is greyed out: Settings, Apps, Mirror Pro, the ⋮ menu, Allow restricted settings, then turn it on.</li>
     <li>Type the 6-character code shown on the phone into the box above and press Connect.</li>
     <li>Bluetooth mode (no Wi-Fi needed, for school networks and VPNs): on the phone pick Bluetooth, tap Start and allow Nearby devices, then press Bluetooth here and pick MirrorPro-&lt;code&gt;. Lower picture quality; change resolution, quality and fps under settings (higher resolution means fewer fps).</li>
+    <li>Lock: the Lock button here locks the phone, which pauses mirroring (newer Android stops screen sharing when the phone locks). The connection stays up: unlock the phone and tap "Tap to resume mirroring" in its notifications (or Resume in the app). On Start the app asks to modify system settings (for "Dim screen while mirroring") and to ignore battery optimization; allow both so mirroring keeps running.</li>
   </ol>
-  <p>Mouse: click to tap, hold half a second for a long press, drag to swipe, wheel to scroll. Esc is Back. Typing goes into the text box; Enter sends it (Enter or Backspace in an empty box are sent as keys). Both devices on the same Wi-Fi works best.</p>
+  <p>Mouse: click to tap, hold half a second for a long press, drag to swipe, wheel to scroll. Esc is Back. Typing goes straight to the phone's focused text field, key by key (click the picture first if a box here has focus). For long text or IME input, use the paste box and Send. Both devices on the same Wi-Fi works best.</p>
 </details>
 
 <script>
@@ -223,8 +231,8 @@
       if (s === "connected") {
         clearTimeout(timeoutTimer);
         wasConnected = true; retries = 0;
-        setStatus("Connected");
-        setMsg(info && info.on === false ? "Phone screen is off or folded" : "");
+        setStatus(connectedStatus());
+        setMsg(infoMsg(""));
         startStats();
       } else if (s === "disconnected") {
         setStatus("Connection unstable");
@@ -296,6 +304,19 @@
 
   function onCtlMessage(ev) { onPhoneJson(ev.data); }
 
+  var PAUSED_MSG = "Phone locked: unlock it and tap Resume on the phone";
+  function infoMsg(dflt) {
+    if (info && info.paused) return PAUSED_MSG;
+    if (info && info.on === false) return "Phone screen is off or folded";
+    return dflt;
+  }
+  function connectedStatus() {
+    var s = bleOn ? "Connected over Bluetooth" : "Connected";
+    if (info && info.paused) return s + " (paused: " + PAUSED_MSG + ")";
+    if (controlOff) return s + " (view only: turn on Enable control on the phone)";
+    return s;
+  }
+
   function onPhoneJson(text) {
     var m; try { m = JSON.parse(text); } catch (e) { return; }
     if (m.t === "pong" && typeof m.ts === "number") rtt = Math.round(performance.now() - m.ts);
@@ -303,10 +324,12 @@
       info = m;
       if (m.w > 0 && m.h > 0) screen.style.aspectRatio = m.w + " / " + m.h;
       controlOff = m.control === false;
-      if (controlOff) setStatus("Connected (view only: turn on Enable control on the phone)");
-      setMsg(m.on === false ? "Phone screen is off or folded" : "");
+      if (linkOpen() && (bleOn || (pc && pc.connectionState === "connected"))) setStatus(connectedStatus());
+      setMsg(infoMsg(msgEl.textContent === "Waiting for picture" ? "Waiting for picture" : ""));
+    } else if (m.t === "touches") {
+      $("sTouchNote").textContent = m.phone === false ? "(this phone doesn't allow showing its own taps; browser touches still show)" : "";
     } else if (m.t === "error" && m.m === "control_off") {
-      if (!controlOff) { controlOff = true; setStatus("Connected (view only: turn on Enable control on the phone)"); }
+      if (!controlOff) { controlOff = true; setStatus(connectedStatus()); }
     }
   }
 
@@ -380,8 +403,8 @@
       }).then(function () {
         bleRetries = 0;
         sendCfg();
-        setStatus(controlOff ? "Connected over Bluetooth (view only: turn on Enable control on the phone)" : "Connected over Bluetooth");
-        setMsg(info && info.on === false ? "Phone screen is off or folded" : "Waiting for picture");
+        setStatus(connectedStatus());
+        setMsg(infoMsg("Waiting for picture"));
         var id = 0;
         clearInterval(blePing);
         blePing = setInterval(function () { if (statsOn) send({ t: "ping", id: ++id, ts: performance.now() }); }, 2000);
@@ -524,6 +547,7 @@
   function sendCfg() {
     var c = loadCfg(bleOn ? "ble" : "wifi");
     send({ t: "cfg", long: c.long, q: c.q, fps: c.fps, auto: c.auto });
+    send({ t: "touches", on: showTouches }); // phone turns Android "Show taps" on or off
   }
   function onCfgInput(ev) {
     var c = {
@@ -568,6 +592,26 @@
     }, 1000);
   }
 
+  // ---------------- touch feedback ----------------
+
+  var touchEl = $("touch"), sTouch = $("sTouch"), showTouches = true;
+  try { showTouches = localStorage.getItem("mp_touches") !== "0"; } catch (e) {}
+  sTouch.checked = showTouches;
+  sTouch.addEventListener("change", function () {
+    showTouches = sTouch.checked;
+    try { localStorage.setItem("mp_touches", showTouches ? "1" : "0"); } catch (e) {}
+    if (!showTouches) touchEl.className = "";
+    if (linkOpen()) send({ t: "touches", on: showTouches });
+  });
+  function touchAt(clientX, clientY) {
+    if (!showTouches) return;
+    var r = screen.getBoundingClientRect();
+    touchEl.style.left = (clientX - r.left - screen.clientLeft) + "px";
+    touchEl.style.top = (clientY - r.top - screen.clientTop) + "px";
+    touchEl.className = "on";
+  }
+  function touchEnd() { touchEl.className = ""; } // fades out over 0.4 s
+
   // ---------------- input mapping ----------------
 
   // Normalized 0..1 position inside the visible video picture (object-fit: contain).
@@ -594,6 +638,7 @@
     if (!p.inside) return;
     e.preventDefault();
     screen.setPointerCapture(e.pointerId);
+    touchAt(e.clientX, e.clientY);
     ptr = { id: e.pointerId, sx: e.clientX, sy: e.clientY, start: p, mode: "pending", lastMove: 0, pendingMove: null, moveTimer: null };
     ptr.timer = setTimeout(function () {
       if (ptr && ptr.mode === "pending") { ptr.mode = "long"; send({ t: "long", x: r4(p.x), y: r4(p.y) }); }
@@ -603,6 +648,7 @@
   screen.addEventListener("pointermove", function (e) {
     if (!ptr || e.pointerId !== ptr.id) return;
     e.preventDefault();
+    touchAt(e.clientX, e.clientY);
     if (ptr.mode === "pending" && Math.hypot(e.clientX - ptr.sx, e.clientY - ptr.sy) > DRAG_PX) {
       clearTimeout(ptr.timer);
       ptr.mode = "drag";
@@ -633,6 +679,7 @@
   function endPointer(e, cancelled) {
     if (!ptr || e.pointerId !== ptr.id) return;
     clearTimeout(ptr.timer); clearTimeout(ptr.moveTimer);
+    touchEnd();
     var p = norm(e.clientX, e.clientY);
     if (ptr.mode === "pending" && !cancelled) send({ t: "tap", x: r4(ptr.start.x), y: r4(ptr.start.y) });
     else if (ptr.mode === "drag") send({ t: "up", x: r4(p.x), y: r4(p.y) });
@@ -680,15 +727,28 @@
     }
   });
 
-  // Keyboard: Esc = Back; printable keys go to the text box.
+  // Keyboard: each keystroke goes straight to the phone, unless a box on this page has focus
+  // (code, settings, paste). Esc = Back.
+  var KEYMAP = { Enter: "enter", Backspace: "backspace", Tab: "tab", Delete: "del",
+    ArrowUp: "arrow_up", ArrowDown: "arrow_down", ArrowLeft: "arrow_left", ArrowRight: "arrow_right" };
+  function inField(t) { return t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable); }
   document.addEventListener("keydown", function (e) {
-    var t = e.target;
-    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
+    if (inField(e.target) || e.isComposing) return;
     if (e.key === "Escape") { e.preventDefault(); send({ t: "key", k: "back" }); return; }
-    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && linkOpen()) {
-      textEl.focus(); // the character lands in the box
+    if (!linkOpen() || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === " ") { e.preventDefault(); send({ t: "key", k: "space" }); return; }
+    if (KEYMAP[e.key]) { e.preventDefault(); send({ t: "key", k: KEYMAP[e.key] }); return; }
+    if (e.key.length === 1 || (e.key.length === 2 && e.key.codePointAt(0) > 0xffff)) {
+      e.preventDefault(); send({ t: "ime", s: e.key });
     }
   });
+  // Ctrl+V outside the boxes pastes straight to the phone.
+  document.addEventListener("paste", function (e) {
+    if (inField(e.target) || !linkOpen()) return;
+    var s = e.clipboardData && e.clipboardData.getData("text");
+    if (s) { e.preventDefault(); send({ t: "text", s: s }); }
+  });
+  screen.addEventListener("pointerdown", function () { screen.focus({ preventScroll: true }); });
 })();
 </script>
 <details><summary>Relay (TURN)</summary>

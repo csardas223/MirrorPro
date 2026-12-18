@@ -23,6 +23,15 @@ object AppState {
 
     fun setStatus(status: String) = set(running, status)
 
+    /** Capture paused (phone locked or sharing stopped) while the link stays up. */
+    @Volatile var paused = false
+        private set
+
+    fun setPaused(p: Boolean) {
+        paused = p
+        main.post { listeners.toList().forEach { it() } }
+    }
+
     fun addListener(l: () -> Unit) { listeners.add(l) }
     fun removeListener(l: () -> Unit) { listeners.remove(l) }
 

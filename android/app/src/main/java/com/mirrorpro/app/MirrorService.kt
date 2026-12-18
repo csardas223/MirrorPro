@@ -51,6 +51,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     companion object {
         const val ACTION_START = "com.mirrorpro.app.START"
         const val ACTION_STOP = "com.mirrorpro.app.STOP"
+        const val ACTION_RESUME = "com.mirrorpro.app.RESUME"
         const val EXTRA_DATA = "data"
         const val EXTRA_MODE = "mode"
         const val MODE_WIFI = "wifi"
@@ -59,6 +60,8 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         private const val MAX_CFG_LONG = 1920
         private const val CHANNEL = "mirror"
         private const val NOTIF_ID = 1
+        private const val RESUME_NOTIF_ID = 2
+        private const val RESUME_CHANNEL = "resume"
         private const val MAX_LONG_SIDE = 1280
         private const val FPS = 30
     }
@@ -86,12 +89,16 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     private var capW = 0
     private var capH = 0
     private var wakeLock: PowerManager.WakeLock? = null
-    private var stopping = false
+    private var cpuLock: PowerManager.WakeLock? = null
+    /** Screen capture stopped (lock, or sharing ended from the system UI) but the link is kept. */
+    @Volatile private var paused = false
+    @Volatile private var stopping = false
     private var started = false
     private var bleMode = false
 
     // Live settings from the browser ({t:"cfg"}).
     private var bleLong = BLE_LONG_SIDE
+    @Volatile private var jpegQuality = 50
     private var wifiLong = MAX_LONG_SIDE
     private var wifiFps = FPS
     private var wifiBitrate = 2_500_000
@@ -99,7 +106,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
     // Bluetooth mode.
     private var ble: BleServer? = null
-    private var jpeg: JpegCapture? = null
+    @Volatile private var jpeg: JpegCapture? = null
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) {}
@@ -117,8 +124,9 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            // User ended sharing from the system UI.
-            main.post { stopEverything("Screen sharing ended") }
+            // Locking the phone (Android 15+) or "stop sharing" in the system UI. Keep the
+            // Bluetooth / Wi-Fi link up and wait for the user to resume.
+            worker.execute { pauseCapture() }
         }
     }
 
@@ -128,17 +136,14 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         when (intent?.action) {
             ACTION_STOP -> { stopEverything("Stopped"); return START_NOT_STICKY }
             ACTION_START -> {
-                val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
-                    intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
-                } else {
-                    @Suppress("DEPRECATION") intent.getParcelableExtra(EXTRA_DATA)
-                }
-                if (data == null || started) return START_NOT_STICKY
+                val data = consent(intent)
+                if (data == null || started) return START_STICKY
                 bleMode = intent.getStringExtra(EXTRA_MODE) == MODE_BLE
                 // Must be in the foreground with type mediaProjection BEFORE getMediaProjection (Android 14).
-                startForeground(NOTIF_ID, buildNotification("Waiting for browser"), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                if (!foreground(true, "Waiting for browser")) { stopSelf(); return START_NOT_STICKY }
                 started = true
                 AppState.set(true, "Starting")
+                sessionOn()
                 worker.execute {
                     try {
                         if (bleMode) setupBle(data)
@@ -151,10 +156,60 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                     }
                 }
             }
-            else -> return START_NOT_STICKY
+            ACTION_RESUME -> {
+                val data = consent(intent) ?: return START_STICKY
+                if (!started || stopping) return START_STICKY
+                if (!foreground(true, "Resuming")) return START_STICKY
+                worker.execute { resumeCapture(data) }
+            }
+            null -> {
+                // START_STICKY restart after the system killed us: no screen-capture consent
+                // survives, so bring the link back up paused and ask the user to resume.
+                if (started) return START_STICKY
+                bleMode = getSharedPreferences("mirrorpro", MODE_PRIVATE).getString("mode", MODE_WIFI) == MODE_BLE
+                if (!foreground(false, "Paused. Tap Resume")) { stopSelf(); return START_NOT_STICKY }
+                started = true
+                paused = true
+                AppState.set(true, "Restarted. Tap Resume on the phone")
+                AppState.setPaused(true)
+                sessionOn()
+                worker.execute {
+                    try {
+                        if (bleMode) setupBle(null)
+                        else { setupMedia(null); connectSignaling() }
+                        showResumeNotification()
+                    } catch (t: Throwable) {
+                        main.post { stopEverything("Could not restart: ${t.message}") }
+                    }
+                }
+            }
+            else -> return START_STICKY
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
+
+    private fun consent(intent: Intent): Intent? = if (Build.VERSION.SDK_INT >= 33) {
+        intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+    } else {
+        @Suppress("DEPRECATION") intent.getParcelableExtra(EXTRA_DATA)
+    }
+
+    /**
+     * Foreground with mediaProjection (when capturing) plus connectedDevice, so the service stays
+     * in the foreground while capture is paused and the Bluetooth / Wi-Fi link is kept.
+     */
+    private fun foreground(capturing: Boolean, text: String): Boolean = try {
+        val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+            (if (capturing) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0)
+        startForeground(NOTIF_ID, buildNotification(text), type)
+        true
+    } catch (t: Throwable) {
+        AppState.setStatus("Could not run in the foreground: ${t.message}")
+        false
+    }
+
+    /** Swiping the app away from Recents must not end mirroring. */
+    override fun onTaskRemoved(rootIntent: Intent?) {}
 
     override fun onDestroy() {
         if (!stopping) stopEverything("Stopped")
@@ -163,7 +218,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
     // ---------------- media ----------------
 
-    private fun setupMedia(data: Intent) {
+    private fun setupMedia(data: Intent?) {
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(applicationContext).createInitializationOptions()
         )
@@ -177,12 +232,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         source = src
         val h = SurfaceTextureHelper.create("MirrorProCapture", egl.eglBaseContext)
         helper = h
-        val cap = ScreenCapture(data, projectionCallback)
-        capture = cap
-        cap.initialize(h, applicationContext, src.capturerObserver)
-        val (w, hh) = captureSize()
-        capW = w; capH = hh
-        cap.startCapture(w, hh, FPS)
+        if (data != null) startScreen(data)
         track = factory!!.createVideoTrack("screen0", src)
         main.post {
             getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, main)
@@ -190,6 +240,90 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                 getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(netCallback)
             } catch (_: Throwable) {}
         }
+    }
+
+    /** Wi-Fi: start a ScreenCapture on the existing source (first start and after a pause). */
+    private fun startScreen(data: Intent) {
+        val h = helper ?: return
+        val src = source ?: return
+        val cap = ScreenCapture(data, projectionCallback)
+        cap.initialize(h, applicationContext, src.capturerObserver)
+        val (w, hh) = captureSize(wifiLong)
+        capW = w; capH = hh
+        cap.startCapture(w, hh, FPS)
+        capture = cap
+    }
+
+    /** Bluetooth: start a JpegCapture feeding the existing BLE server. */
+    private fun startJpeg(data: Intent) {
+        val server = ble ?: return
+        val (w, h) = captureSize(bleLong)
+        capW = w; capH = h
+        val cap = JpegCapture(applicationContext, data, projectionCallback) { server.offerFrame(it) }
+        cap.quality = jpegQuality
+        cap.start(w, h)
+        jpeg = cap
+        server.captureRestarted()
+    }
+
+    /** Worker. Screen capture stopped underneath us: drop it, keep the link and the service. */
+    private fun pauseCapture() {
+        if (!started || stopping || paused) return
+        paused = true
+        AppState.setPaused(true)
+        try { capture?.stopCapture(); capture?.dispose() } catch (_: Throwable) {}
+        capture = null
+        try { jpeg?.stop() } catch (_: Throwable) {}
+        jpeg = null
+        main.post { if (started && !stopping) foreground(false, "Paused. Tap to resume mirroring") }
+        status("Paused: phone locked or sharing stopped. Tap Resume")
+        showResumeNotification()
+        sendInfo()
+    }
+
+    /** Worker. Fresh consent from the Resume tap: restart capture on the same link. */
+    private fun resumeCapture(data: Intent) {
+        if (!started || stopping) return
+        try { capture?.stopCapture(); capture?.dispose() } catch (_: Throwable) {}
+        capture = null
+        try { jpeg?.stop() } catch (_: Throwable) {}
+        jpeg = null
+        try {
+            if (bleMode) startJpeg(data) else startScreen(data)
+        } catch (t: Throwable) {
+            status("Resume failed: ${t.message}")
+            paused = true
+            AppState.setPaused(true)
+            main.post { if (started && !stopping) foreground(false, "Paused. Tap to resume mirroring") }
+            return
+        }
+        paused = false
+        AppState.setPaused(false)
+        try { getSystemService(NotificationManager::class.java).cancel(RESUME_NOTIF_ID) } catch (_: Throwable) {}
+        status(if (bleMode) "Mirroring resumed (Bluetooth)" else if (pc != null) "Connected" else "Ready. Enter the code in the browser")
+        sendInfo()
+    }
+
+    private fun showResumeNotification() {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (nm.getNotificationChannel(RESUME_CHANNEL) == null) {
+                nm.createNotificationChannel(NotificationChannel(RESUME_CHANNEL, "Resume mirroring", NotificationManager.IMPORTANCE_HIGH))
+            }
+            val open = PendingIntent.getActivity(
+                this, 2, Intent(this, ResumeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val n = Notification.Builder(this, RESUME_CHANNEL)
+                .setContentTitle("Tap to resume mirroring")
+                .setContentText("Mirroring paused when the phone locked. The browser stays connected.")
+                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_CALL)
+                .build()
+            nm.notify(RESUME_NOTIF_ID, n)
+        } catch (_: Throwable) {}
     }
 
     /** Capture size: real display aspect, long side at most MAX_LONG_SIDE, even numbers. */
@@ -226,6 +360,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             bleLong = long
             val (w, h) = captureSize(bleLong)
             if (w != capW || h != capH) { capW = w; capH = h; jpeg?.resize(w, h) }
+            jpegQuality = q
             jpeg?.quality = q
             ble?.configure(q, fps, auto)
         } else {
@@ -243,16 +378,12 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
     // ---------------- Bluetooth mode ----------------
 
-    private fun setupBle(data: Intent) {
+    private fun setupBle(data: Intent?) {
         val name = "MirrorPro-" + AppState.code(this)
         val server = BleServer(applicationContext, name, this)
         ble = server
-        val (w, h) = captureSize(bleLong)
-        capW = w; capH = h
-        val cap = JpegCapture(applicationContext, data, projectionCallback) { server.offerFrame(it) }
-        jpeg = cap
-        server.onQuality = { cap.quality = it }
-        cap.start(w, h)
+        server.onQuality = { jpegQuality = it; jpeg?.quality = it }
+        if (data != null) startJpeg(data)
         server.start()
         main.post { getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, main) }
         AppState.setStatus("Starting Bluetooth")
@@ -261,7 +392,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     override fun onBleStatus(s: String) { worker.execute { if (started && !stopping) status(s) } }
     override fun onBleControl(text: String) = onControl(text) { o -> ble?.sendJson(o.toString(), false) }
     override fun onBleSubscribed() { worker.execute { sendInfo() } }
-    override fun onBleConnected(connected: Boolean) { worker.execute { wake(connected) } }
+    override fun onBleConnected(connected: Boolean) { if (connected) worker.execute { sendInfo() } }
     override fun wantFrame() { jpeg?.requestFrame() }
 
     // ---------------- signaling ----------------
@@ -340,7 +471,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                 worker.execute {
                     if (connectionId != myConn) return@execute
                     when (s) {
-                        PeerConnection.PeerConnectionState.CONNECTED -> { status("Connected"); wake(true) }
+                        PeerConnection.PeerConnectionState.CONNECTED -> status(if (paused) "Connected (paused. Tap Resume)" else "Connected")
                         PeerConnection.PeerConnectionState.DISCONNECTED -> status("Connection unstable")
                         PeerConnection.PeerConnectionState.FAILED -> closePeer("Connection failed. Ready")
                         else -> {}
@@ -446,7 +577,6 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         connectionId = null
         remoteDescSet = false
         pendingCandidates.clear()
-        wake(false)
         if (newStatus != null) status(newStatus)
     }
 
@@ -458,6 +588,12 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         when (m.optString("t")) {
             "ping" -> reply(JSONObject().put("t", "pong").put("id", m.opt("id")).put("ts", m.opt("ts")))
             "cfg" -> worker.execute { if (started && !stopping) applyCfg(m) }
+            "touches" -> worker.execute {
+                if (started && !stopping) {
+                    val ok = if (m.optBoolean("on", true)) ShowTaps.apply(this) else { ShowTaps.restore(this); true }
+                    reply(JSONObject().put("t", "touches").put("phone", ok))
+                }
+            }
             else -> {
                 val svc = ControlService.instance
                 if (svc == null) reply(JSONObject().put("t", "error").put("m", "control_off"))
@@ -480,24 +616,42 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             .put("rot", (d?.rotation ?: 0) * 90)
             .put("on", d?.state != Display.STATE_OFF)
             .put("control", ControlService.instance != null)
+            .put("paused", paused)
         if (bleMode) ble?.sendJson(o.toString(), true) else send(dc, o)
     }
 
     // ---------------- misc ----------------
 
+    /**
+     * For the whole session (Start to Stop): keep the screen on so the phone does not auto-lock
+     * (locking stops screen capture on newer Android), keep the CPU awake for the Bluetooth /
+     * Wi-Fi link, and dim the screen if the user asked for it.
+     */
+    private fun sessionOn() {
+        wake(true)
+        if (getSharedPreferences("mirrorpro", MODE_PRIVATE).getBoolean("dim", true)) ScreenDim.apply(this)
+    }
+
     @Suppress("DEPRECATION")
     private fun wake(on: Boolean) {
         try {
+            val pm = getSystemService(PowerManager::class.java)
             if (on) {
-                if (wakeLock?.isHeld == true) return
-                val pm = getSystemService(PowerManager::class.java)
-                wakeLock = pm.newWakeLock(
-                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                    "MirrorPro:viewer"
-                ).also { it.acquire(4 * 60 * 60 * 1000L) }
+                if (wakeLock?.isHeld != true) {
+                    wakeLock = pm.newWakeLock(
+                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                        "MirrorPro:screen"
+                    ).also { it.acquire(12 * 60 * 60 * 1000L) }
+                }
+                if (cpuLock?.isHeld != true) {
+                    cpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MirrorPro:link")
+                        .also { it.acquire(12 * 60 * 60 * 1000L) }
+                }
             } else {
                 wakeLock?.let { if (it.isHeld) it.release() }
                 wakeLock = null
+                cpuLock?.let { if (it.isHeld) it.release() }
+                cpuLock = null
             }
         } catch (_: Throwable) {}
     }
@@ -540,6 +694,11 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         stopping = true
         try { getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener) } catch (_: Throwable) {}
         try { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCallback) } catch (_: Throwable) {}
+        try { getSystemService(NotificationManager::class.java).cancel(RESUME_NOTIF_ID) } catch (_: Throwable) {}
+        wake(false)
+        ScreenDim.restore(this)
+        ShowTaps.restore(this)
+        AppState.setPaused(false)
         val done = java.util.concurrent.CountDownLatch(1)
         worker.execute {
             try {
