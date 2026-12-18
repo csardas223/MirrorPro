@@ -71,11 +71,13 @@
 
   var SERVER = "wss://0.peerjs.com:443/peerjs?key=peerjs";
   var ICE = [
-    { urls: "stun:stun.l.google.com:19302" },
+    { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302", "stun:stun2.l.google.com:19302"] },
+    { urls: ["stun:stun.cloudflare.com:3478", "stun:global.stun.twilio.com:3478"] },
     { urls: ["turn:openrelay.metered.ca:80", "turn:openrelay.metered.ca:443", "turn:openrelay.metered.ca:443?transport=tcp"],
       username: "openrelayproject", credential: "openrelayproject" }
   ];
-  var CONNECT_TIMEOUT = 20000;
+  try { var R = JSON.parse(localStorage.getItem("mp_relay") || "null"); if (R && R.urls) ICE.push({ urls: R.urls.split(/[\s,]+/).filter(Boolean), username: R.u, credential: R.p }); } catch (e) {}
+  var CONNECT_TIMEOUT = 35000;
 
   var $ = function (id) { return document.getElementById(id); };
   var codeEl = $("code"), connectBtn = $("connect"), statusEl = $("status"), statsEl = $("stats");
@@ -135,7 +137,7 @@
       if (wanted && !(pc && pc.connectionState === "connected")) fail("Lost the signaling server");
     };
     timeoutTimer = setTimeout(function () {
-      if (!(pc && pc.connectionState === "connected")) fail("Could not connect. Make sure both are on the same Wi-Fi and Mirror Pro shows Ready.");
+      if (!(pc && pc.connectionState === "connected")) fail("Could not link directly. The network is blocking peer-to-peer: add a relay (TURN) under Relay below, or turn off VPNs.");
     }, CONNECT_TIMEOUT);
   }
 
@@ -427,5 +429,12 @@
   });
 })();
 </script>
+<details><summary>Relay (TURN)</summary>
+<p>Only needed when a network blocks direct peer-to-peer (school/work Wi-Fi, VPN, mobile data). Use your own TURN server, e.g. a free Metered or Cloudflare TURN key.</p>
+<p>URLs <input id="rUrls" size="50" placeholder="turn:example.com:443?transport=tcp"></p>
+<p>Username <input id="rU" size="20"> Password <input id="rP" size="20" type="password"> <button id="rSave">Save</button></p>
+</details>
+<script>(function(){var g=function(i){return document.getElementById(i)};try{var R=JSON.parse(localStorage.getItem("mp_relay")||"null");if(R){g("rUrls").value=R.urls||"";g("rU").value=R.u||"";g("rP").value=R.p||"";}}catch(e){}
+g("rSave").onclick=function(){localStorage.setItem("mp_relay",JSON.stringify({urls:g("rUrls").value.trim(),u:g("rU").value.trim(),p:g("rP").value}));location.reload();};})();</script>
 </body>
 </html>
