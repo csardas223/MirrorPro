@@ -35,6 +35,17 @@
   <span id="status">Not connected</span>
   <span id="stats" hidden></span>
   <button class="linkbtn" id="statsToggle">stats</button>
+  <button class="linkbtn" id="setToggle">settings</button>
+</div>
+
+<div id="settings" hidden>
+  <p>Settings for <span id="setMode">Bluetooth</span> mode</p>
+  <p><label>Resolution <select id="sLong">
+    <option>240</option><option>360</option><option>480</option><option>640</option><option>720</option><option>960</option><option>1080</option>
+  </select> px</label></p>
+  <p><label>Quality <input id="sQ" type="range" min="10" max="95" step="1"></label> <span id="sQv"></span></p>
+  <p><label>Max fps <input id="sFps" type="range" min="1" max="30" step="1"></label> <span id="sFpsv"></span></p>
+  <p><label><input id="sAuto" type="checkbox"> Auto-adjust</label></p>
 </div>
 
 <div id="stage">
@@ -64,7 +75,7 @@
     <li>Open Mirror Pro and tap Start, then allow screen sharing (choose the entire screen).</li>
     <li>Tap Enable control and turn on "Mirror Pro control". On Samsung, if the switch is greyed out: Settings, Apps, Mirror Pro, the ⋮ menu, Allow restricted settings, then turn it on.</li>
     <li>Type the 6-character code shown on the phone into the box above and press Connect.</li>
-    <li>Bluetooth mode (no Wi-Fi needed, for school networks and VPNs): on the phone pick Bluetooth, tap Start and allow Nearby devices, then press Bluetooth here and pick MirrorPro-&lt;code&gt;. Lower picture quality, about 3 to 8 fps.</li>
+    <li>Bluetooth mode (no Wi-Fi needed, for school networks and VPNs): on the phone pick Bluetooth, tap Start and allow Nearby devices, then press Bluetooth here and pick MirrorPro-&lt;code&gt;. Lower picture quality; change resolution, quality and fps under settings (higher resolution means fewer fps).</li>
   </ol>
   <p>Mouse: click to tap, hold half a second for a long press, drag to swipe, wheel to scroll. Esc is Back. Typing goes into the text box; Enter sends it (Enter or Backspace in an empty box are sent as keys). Both devices on the same Wi-Fi works best.</p>
 </details>
@@ -114,6 +125,7 @@
     if (code.length !== 6) { setStatus("Enter the 6-character code from the phone"); codeEl.focus(); return; }
     try { localStorage.setItem("mirrorpro.code", code); } catch (e) {}
     wanted = true;
+    setCfgMode("wifi");
     connectBtn.textContent = "Disconnect";
     dst = "mirrorpro-" + code.toLowerCase();
     start();
@@ -277,6 +289,7 @@
   function linkOpen() { return bleOn ? !!bleCtl : !!(dc && dc.readyState === "open"); }
 
   function onCtlOpen() {
+    sendCfg();
     var id = 0;
     pingTimer = setInterval(function () { send({ t: "ping", id: ++id, ts: performance.now() }); }, 1000);
   }
@@ -327,6 +340,7 @@
       if (!dev) return;
       bleDev = dev;
       bleWanted = true; bleRetries = 0;
+      setCfgMode("ble");
       dev.addEventListener("gattserverdisconnected", onBleGone);
       return bleConnect();
     }).catch(function (e) {
@@ -365,6 +379,7 @@
         return c[2].readValue().then(function (v) { onPhoneJson(new TextDecoder().decode(v)); }).catch(function () {});
       }).then(function () {
         bleRetries = 0;
+        sendCfg();
         setStatus(controlOff ? "Connected over Bluetooth (view only: turn on Enable control on the phone)" : "Connected over Bluetooth");
         setMsg(info && info.on === false ? "Phone screen is off or folded" : "Waiting for picture");
         var id = 0;
@@ -476,26 +491,79 @@
 
   if (!navigator.bluetooth) bleBtn.title = BLE_OFF_MSG;
 
+  // ---------------- settings ----------------
+
+  // One set per mode, so Bluetooth limits don't slow down Wi-Fi.
+  var CFG_DEFAULTS = { ble: { long: 480, q: 50, fps: 10, auto: false }, wifi: { long: 1080, q: 70, fps: 30, auto: false } };
+  var LONGS = [240, 360, 480, 640, 720, 960, 1080];
+  var cfgMode = "ble";
+  try { if (localStorage.getItem("mp_mode") === "wifi") cfgMode = "wifi"; } catch (e) {}
+  var sLong = $("sLong"), sQ = $("sQ"), sFps = $("sFps"), sAuto = $("sAuto");
+
+  function clampInt(v, lo, hi, d) { v = parseInt(v, 10); return isNaN(v) ? d : Math.max(lo, Math.min(hi, v)); }
+  function loadCfg(mode) {
+    var d = CFG_DEFAULTS[mode], c = null;
+    try { c = JSON.parse(localStorage.getItem("mp_cfg_" + mode) || "null"); } catch (e) {}
+    if (!c || typeof c !== "object") c = {};
+    var long = clampInt(c.long, 240, 1080, d.long);
+    if (LONGS.indexOf(long) < 0) long = d.long;
+    return { long: long, q: clampInt(c.q, 10, 95, d.q), fps: clampInt(c.fps, 1, 30, d.fps), auto: typeof c.auto === "boolean" ? c.auto : d.auto };
+  }
+  function showCfg() {
+    var c = loadCfg(cfgMode);
+    $("setMode").textContent = cfgMode === "ble" ? "Bluetooth" : "Wi-Fi";
+    sLong.value = String(c.long); sQ.value = c.q; sFps.value = c.fps; sAuto.checked = c.auto;
+    $("sQv").textContent = c.q; $("sFpsv").textContent = c.fps;
+  }
+  function setCfgMode(mode) {
+    if (mode === cfgMode) return;
+    cfgMode = mode;
+    try { localStorage.setItem("mp_mode", mode); } catch (e) {}
+    showCfg();
+  }
+  function sendCfg() {
+    var c = loadCfg(bleOn ? "ble" : "wifi");
+    send({ t: "cfg", long: c.long, q: c.q, fps: c.fps, auto: c.auto });
+  }
+  function onCfgInput(ev) {
+    var c = {
+      long: clampInt(sLong.value, 240, 1080, 480), q: clampInt(sQ.value, 10, 95, 50),
+      fps: clampInt(sFps.value, 1, 30, 10), auto: sAuto.checked
+    };
+    if (ev.target !== sAuto) { c.auto = false; sAuto.checked = false; } // touching a setting turns auto off
+    $("sQv").textContent = c.q; $("sFpsv").textContent = c.fps;
+    try { localStorage.setItem("mp_cfg_" + cfgMode, JSON.stringify(c)); } catch (e) {}
+    if (linkOpen() && (bleOn ? "ble" : "wifi") === cfgMode) sendCfg();
+  }
+  [sLong, sQ, sFps, sAuto].forEach(function (el) { el.addEventListener("change", onCfgInput); });
+  [sQ, sFps].forEach(function (el) { el.addEventListener("input", function () { $("sQv").textContent = sQ.value; $("sFpsv").textContent = sFps.value; }); });
+  $("setToggle").onclick = function () { var p = $("settings"); p.hidden = !p.hidden; };
+  showCfg();
+
   // ---------------- stats ----------------
 
   var statsOn = false;
   $("statsToggle").onclick = function () { statsOn = !statsOn; statsEl.hidden = !statsOn; };
 
+  var lastRtp = null;
   function startStats() {
     clearInterval(statsTimer);
+    lastRtp = null;
     statsTimer = setInterval(function () {
       if (bleOn) { bleStats(); return; }
       if (!pc) return;
       pc.getStats().then(function (r) {
-        var fps = null, codec = "", w = 0, h = 0, codecs = {}, codecId = null;
+        var fps = null, codec = "", w = 0, h = 0, codecs = {}, codecId = null, kbs = "-";
         r.forEach(function (s) {
           if (s.type === "inbound-rtp" && s.kind === "video") {
             fps = s.framesPerSecond; w = s.frameWidth || 0; h = s.frameHeight || 0; codecId = s.codecId;
+            if (lastRtp && s.timestamp > lastRtp.ts) kbs = Math.round((s.bytesReceived - lastRtp.b) / 1024 / ((s.timestamp - lastRtp.ts) / 1000));
+            lastRtp = { b: s.bytesReceived || 0, ts: s.timestamp };
           }
           if (s.type === "codec") codecs[s.id] = s.mimeType;
         });
         if (codecId && codecs[codecId]) codec = codecs[codecId].replace("video/", "");
-        statsEl.textContent = "rtt " + (rtt == null ? "-" : rtt + " ms") + "  " + (fps == null ? "-" : Math.round(fps)) + " fps  " + w + "x" + h + "  " + codec;
+        statsEl.textContent = "rtt " + (rtt == null ? "-" : rtt + " ms") + "  " + (fps == null ? "-" : Math.round(fps)) + " fps  " + kbs + " KB/s  " + w + "x" + h + "  " + codec;
       }).catch(function () {});
     }, 1000);
   }

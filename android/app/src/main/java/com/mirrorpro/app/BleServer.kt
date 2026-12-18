@@ -58,7 +58,6 @@ class BleServer(
         private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private const val HEADER = 6
         private const val MAX_ATTR = 512
-        private const val MIN_FRAME_MS = 125L    // at most 8 fps
         private const val REFRESH_MS = 2000L     // resend the last frame when the screen is still
         private const val SENT_TIMEOUT_MS = 1500L
         private const val PREFS = "mirrorpro"
@@ -95,11 +94,24 @@ class BleServer(
     private var requested = false
     private var closed = false
 
-    // Adaptive quality (fps target 3..8).
+    // Settings from the browser, and adaptive quality (only when auto is on).
     private var fpsWindowStart = 0L
     private var fpsCount = 0
     var onQuality: ((Int) -> Unit)? = null
-    private var quality = 40
+    private var quality = 50
+    private var minFrameMs = 100L   // fps cap (10 fps)
+    private var auto = false
+
+    /** Browser settings: JPEG quality 10..95, fps cap 1..30, adaptive step-down on/off. Any thread. */
+    fun configure(q: Int, fps: Int, autoAdjust: Boolean) = handler.post {
+        quality = q.coerceIn(10, 95)
+        minFrameMs = 1000L / fps.coerceIn(1, 30)
+        auto = autoAdjust
+        fpsWindowStart = 0L; fpsCount = 0
+        onQuality?.invoke(quality)
+        handler.removeCallbacks(pumpLater)
+        pump()
+    }
 
     // ---------------- lifecycle ----------------
 
@@ -401,7 +413,7 @@ class BleServer(
             val jpeg = pendingJpeg
             if (jpeg == null) { requestFrame(); return }
             val now = SystemClock.uptimeMillis()
-            val wait = MIN_FRAME_MS - (now - frameStartedAt)
+            val wait = minFrameMs - (now - frameStartedAt)
             if (wait > 0) { handler.removeCallbacks(pumpLater); handler.postDelayed(pumpLater, wait); return }
             pendingJpeg = null
             q = chunk(jpeg)
@@ -444,7 +456,7 @@ class BleServer(
         if (fpsWindowStart == 0L) fpsWindowStart = now
         fpsCount++
         val span = now - fpsWindowStart
-        if (span >= 3000) {
+        if (span >= 3000 && auto) {
             val fps = fpsCount * 1000.0 / span
             val q = when {
                 fps < 3.0 && quality > 25 -> quality - 5
@@ -452,6 +464,8 @@ class BleServer(
                 else -> quality
             }
             if (q != quality) { quality = q; onQuality?.invoke(q) }
+            fpsWindowStart = now; fpsCount = 0
+        } else if (span >= 3000) {
             fpsWindowStart = now; fpsCount = 0
         }
     }

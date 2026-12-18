@@ -55,7 +55,8 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         const val EXTRA_MODE = "mode"
         const val MODE_WIFI = "wifi"
         const val MODE_BLE = "ble"
-        private const val BLE_LONG_SIDE = 360
+        private const val BLE_LONG_SIDE = 480     // default until the browser sends its settings
+        private const val MAX_CFG_LONG = 1920
         private const val CHANNEL = "mirror"
         private const val NOTIF_ID = 1
         private const val MAX_LONG_SIDE = 1280
@@ -88,6 +89,13 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     private var stopping = false
     private var started = false
     private var bleMode = false
+
+    // Live settings from the browser ({t:"cfg"}).
+    private var bleLong = BLE_LONG_SIDE
+    private var wifiLong = MAX_LONG_SIDE
+    private var wifiFps = FPS
+    private var wifiBitrate = 2_500_000
+    private var wifiAuto = false     // off = MAINTAIN_RESOLUTION, as before settings existed
 
     // Bluetooth mode.
     private var ble: BleServer? = null
@@ -194,18 +202,43 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
     private fun onDisplayChangedW() {
         if (bleMode) {
-            val (w, h) = captureSize(BLE_LONG_SIDE)
+            val (w, h) = captureSize(bleLong)
             if (w != capW || h != capH) { capW = w; capH = h; jpeg?.resize(w, h) }
             sendInfo()
             return
         }
         if (capture == null) return
-        val (w, h) = captureSize()
+        val (w, h) = captureSize(wifiLong)
         if (w != capW || h != capH) {
             capW = w; capH = h
             capture?.resize(w, h)
         }
         sendInfo()
+    }
+
+    /** {t:"cfg", long, q, fps, auto} from the browser's settings panel. Worker thread. */
+    private fun applyCfg(m: JSONObject) {
+        val long = m.optInt("long", if (bleMode) bleLong else wifiLong).coerceIn(120, MAX_CFG_LONG)
+        val q = m.optInt("q", 50).coerceIn(10, 95)
+        val fps = m.optInt("fps", if (bleMode) 10 else FPS).coerceIn(1, 30)
+        val auto = m.optBoolean("auto", false)
+        if (bleMode) {
+            bleLong = long
+            val (w, h) = captureSize(bleLong)
+            if (w != capW || h != capH) { capW = w; capH = h; jpeg?.resize(w, h) }
+            jpeg?.quality = q
+            ble?.configure(q, fps, auto)
+        } else {
+            wifiLong = long
+            wifiFps = fps
+            wifiAuto = auto
+            // Quality 10..95 maps to a max bitrate of about 0.3..8 Mbps.
+            wifiBitrate = 300_000 + ((q - 10) * 7_700_000L / 85).toInt()
+            val (w, h) = captureSize(wifiLong)
+            if (w != capW || h != capH) { capW = w; capH = h; capture?.resize(w, h) }
+            try { source?.adaptOutputFormat(w, h, wifiFps) } catch (_: Throwable) {}
+            pc?.let { tuneSender(it) }
+        }
     }
 
     // ---------------- Bluetooth mode ----------------
@@ -214,7 +247,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         val name = "MirrorPro-" + AppState.code(this)
         val server = BleServer(applicationContext, name, this)
         ble = server
-        val (w, h) = captureSize(BLE_LONG_SIDE)
+        val (w, h) = captureSize(bleLong)
         capW = w; capH = h
         val cap = JpegCapture(applicationContext, data, projectionCallback) { server.offerFrame(it) }
         jpeg = cap
@@ -386,8 +419,9 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             for (s in peer.senders) {
                 if (s.track()?.kind() != "video") continue
                 val p = s.parameters
-                p.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-                for (e in p.encodings) { e.maxBitrateBps = 2_500_000; e.maxFramerate = FPS }
+                p.degradationPreference = if (wifiAuto) RtpParameters.DegradationPreference.BALANCED
+                    else RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+                for (e in p.encodings) { e.maxBitrateBps = wifiBitrate; e.maxFramerate = wifiFps }
                 s.parameters = p
             }
         } catch (_: Throwable) {}
@@ -423,6 +457,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         val m = try { JSONObject(text) } catch (_: Exception) { return }
         when (m.optString("t")) {
             "ping" -> reply(JSONObject().put("t", "pong").put("id", m.opt("id")).put("ts", m.opt("ts")))
+            "cfg" -> worker.execute { if (started && !stopping) applyCfg(m) }
             else -> {
                 val svc = ControlService.instance
                 if (svc == null) reply(JSONObject().put("t", "error").put("m", "control_off"))

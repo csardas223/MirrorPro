@@ -44,8 +44,8 @@ class JpegCapture(
     private val out = ByteArrayOutputStream(32 * 1024)
     private var stopped = false
 
-    /** JPEG quality, adjusted by the sender (25..50). */
-    @Volatile var quality = 40
+    /** JPEG quality (10..95), set from the browser's settings or by adaptive step-down. */
+    @Volatile var quality = 50
 
     /** Must be called while the service is already in the foreground (type mediaProjection). */
     fun start(w: Int, h: Int) {
@@ -128,7 +128,10 @@ class JpegCapture(
         return out.toByteArray()
     }
 
-    /** Rotation or fold: resize the single virtual display and swap in a new reader. */
+    /**
+     * Rotation, fold, or a new resolution from the browser: resize the single virtual display
+     * (never recreate it) and swap in a new reader of the new size.
+     */
     fun resize(w: Int, h: Int) {
         handler.post {
             if (stopped || (w == width && h == height)) return@post
@@ -141,6 +144,7 @@ class JpegCapture(
                 display?.surface = r.surface
                 held?.close(); held = null
                 old?.close()
+                bitmap?.recycle(); bitmap = null
             } catch (_: Throwable) {
             }
         }
