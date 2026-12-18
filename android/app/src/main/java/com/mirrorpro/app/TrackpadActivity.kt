@@ -40,6 +40,7 @@ class TrackpadActivity : Activity() {
             finish()
             return
         }
+        current = this
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // ScreenDim makes the phone screen almost black while mirroring; a trackpad must be visible.
         val lp = window.attributes
@@ -86,6 +87,11 @@ class TrackpadActivity : Activity() {
             MirrorService.trackpad(false)
         }
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        if (current === this) current = null
+        super.onDestroy()
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -264,11 +270,18 @@ class TrackpadActivity : Activity() {
         }
     }
 
-    private companion object {
+    companion object {
         const val NONE = 0
         const val MOVE = 1
         const val DRAG = 2
         const val SCROLL = 3
         const val IGNORE = 4
+
+        @Volatile private var current: TrackpadActivity? = null
+
+        /** Close the pad (the page's "Touch" button asks for this). Any thread. */
+        fun finishCurrent() {
+            try { current?.finish() } catch (_: Throwable) {}
+        }
     }
 }

@@ -3,10 +3,18 @@ name: Android
 on:
   push:
     branches: [main]
+    # The workflow commits the built APK into docs/ with "[skip ci]"; ignoring that path
+    # (plus the skip-ci marker) keeps the build from retriggering itself in a loop.
+    paths-ignore:
+      - 'docs/MirrorPro.apk'
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: android-main
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -43,3 +51,19 @@ jobs:
           target_commitish: ${{ github.sha }}
           make_latest: true
           files: MirrorPro.apk
+
+      # Host the APK on the site itself (GitHub Pages serves docs/), so the page can
+      # offer a direct "Download APK" button instead of a releases link.
+      - name: Copy APK into the site
+        run: |
+          cp MirrorPro.apk docs/MirrorPro.apk
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/MirrorPro.apk
+          if git diff --cached --quiet; then
+            echo "Site APK already up to date"
+          else
+            git commit -m "Update site APK [skip ci]"
+            git pull --rebase --autostash origin main
+            git push origin HEAD:main
+          fi

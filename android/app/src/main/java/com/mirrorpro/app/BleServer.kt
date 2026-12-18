@@ -31,6 +31,7 @@ import java.util.UUID
  *  FRAME (notify)       JPEG frames in chunks. Each notification: frameId u16, chunkIdx u16,
  *                       chunkCount u16 (little endian), then the chunk bytes.
  *  CTL   (write, wwr)   UTF-8 JSON control messages, same protocol as the WebRTC data channel.
+ *  BULK  (write, wwr)   Same JSON messages, used only for file chunks so control stays fast.
  *  INFO  (read, notify) UTF-8 JSON from the phone: {t:"info",...}, and also pong/error replies.
  *
  * Notifications are flow controlled: the next one is sent only after onNotificationSent.
@@ -55,6 +56,7 @@ class BleServer(
         val FRAME: UUID = UUID.fromString("8a1f0002-4d50-4f52-9a3c-6d6972726f72")
         val CTL: UUID = UUID.fromString("8a1f0003-4d50-4f52-9a3c-6d6972726f72")
         val INFO: UUID = UUID.fromString("8a1f0004-4d50-4f52-9a3c-6d6972726f72")
+        val BULK: UUID = UUID.fromString("8a1f0005-4d50-4f52-9a3c-6d6972726f72")
         private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private const val HEADER = 6
         private const val MAX_ATTR = 512
@@ -154,9 +156,15 @@ class BleServer(
             BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
             BluetoothGattCharacteristic.PERMISSION_READ,
         ).apply { addDescriptor(cccd()) }
+        val bulk = BluetoothGattCharacteristic(
+            BULK,
+            BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+            BluetoothGattCharacteristic.PERMISSION_WRITE,
+        )
         svc.addCharacteristic(frameChar)
         svc.addCharacteristic(ctl)
         svc.addCharacteristic(infoChar)
+        svc.addCharacteristic(bulk)
         if (!s.addService(svc)) events.onBleStatus("Could not add the Bluetooth service")
         // Advertising starts in onServiceAdded.
         handler.postDelayed(tick, 250)
@@ -317,7 +325,7 @@ class BleServer(
             val v = value ?: ByteArray(0)
             handler.post {
                 val s = server ?: return@post
-                if (c.uuid != CTL) {
+                if (c.uuid != CTL && c.uuid != BULK) {
                     if (responseNeeded) s.sendResponse(dev, requestId, BluetoothGatt.GATT_WRITE_NOT_PERMITTED, offset, null)
                     return@post
                 }

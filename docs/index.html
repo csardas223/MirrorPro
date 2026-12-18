@@ -3,38 +3,50 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store">
 <title>Mirror Pro</title>
 <style>
   :root { color-scheme: light dark; }
   html, body { margin: 0; }
-  body { font-family: system-ui, sans-serif; font-size: 14px; padding: 8px 12px; }
+  body { font-family: system-ui, sans-serif; font-size: 14px; padding: 6px 10px; box-sizing: border-box;
+         height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+  #app { display: flex; flex-direction: column; flex: 1; min-height: 0; gap: 6px; }
+  #app[hidden] { display: none; }
   #top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #title { font-weight: 600; font-size: 15px; }
+  .grp { display: inline-flex; gap: 5px; align-items: center; flex-wrap: wrap; }
   #code { width: 7em; text-transform: uppercase; font-family: ui-monospace, monospace; }
-  #status { flex: 1; min-width: 12em; }
+  #status { flex: 1; min-width: 10em; }
   #stats { font-family: ui-monospace, monospace; font-size: 12px; }
-  #stage { display: flex; justify-content: center; margin: 10px 0 6px; }
-  #screen { position: relative; height: calc(100vh - 170px); min-height: 240px; aspect-ratio: 9 / 22;
-            max-width: 100%; border: 1px solid GrayText; background: #000; touch-action: none;
-            user-select: none; -webkit-user-select: none; cursor: default; }
-  #screen:fullscreen { width: 100vw; height: 100vh; max-width: none; aspect-ratio: auto; border: none; }
+  #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+           background: #000; border-radius: 6px; overflow: hidden; }
+  #stage:fullscreen { width: 100vw; height: 100vh; border-radius: 0; }
+  #screen { position: relative; width: 100%; height: 100%; border: 1px solid GrayText; background: #000;
+            touch-action: none; user-select: none; -webkit-user-select: none; cursor: default; }
+  #screen.hovering { cursor: none; }
   #video, #canvas { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; }
   #canvas[hidden], #video[hidden] { display: none; }
   #msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
          text-align: center; padding: 16px; color: #ccc; pointer-events: none; }
   #screen:focus { outline: none; }
-  #bar { display: flex; justify-content: center; gap: 6px; flex-wrap: wrap; }
-  #text { width: 14em; }
-  details { margin-top: 14px; }
+  #bar { display: flex; flex-direction: column; gap: 5px; }
+  .row { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; align-items: center; }
+  #text { width: 22em; max-width: 60vw; }
+  .mode.on { font-weight: 600; outline: 2px solid #FF8A1E; outline-offset: 1px; }
+  #clipPanel { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  #clipBox { flex: 1; min-width: 12em; height: 2em; resize: none; font: inherit; padding: 3px 6px; }
+  .note { font-size: 12px; color: GrayText; }
   #touch { position: absolute; width: 28px; height: 28px; margin: -14px 0 0 -14px; border-radius: 50%;
            background: rgba(255,255,255,0.45); border: 1px solid rgba(0,0,0,0.5); pointer-events: none;
            opacity: 0; transition: opacity 0.4s; }
   #touch.on { opacity: 1; transition: none; }
   .linkbtn { background: none; border: none; padding: 0; color: LinkText; text-decoration: underline; cursor: pointer; font: inherit; }
-  .note { font-size: 12px; color: GrayText; }
+  a.btn { display: inline-block; padding: 2px 8px; border: 1px solid ButtonBorder; border-radius: 4px;
+          background: ButtonFace; color: ButtonText; text-decoration: none; font: inherit; }
   #tpBadge { font-size: 12px; padding: 1px 7px; border-radius: 8px; background: #4da3ff; color: #000; }
-  #tpCursor { position: fixed; left: 0; top: 0; width: 22px; height: 22px; z-index: 10000;
-              pointer-events: none; will-change: transform; filter: drop-shadow(0 1px 1px rgba(0,0,0,0.7)); }
-  #tpCursor[hidden] { display: none; }
+  #tpCursor, #hoverCursor { position: fixed; left: 0; top: 0; width: 22px; height: 22px; z-index: 10000;
+              pointer-events: none; will-change: transform; filter: drop-shadow(0 1px 1px rgba(0,0,0,0.6)); }
+  #tpCursor[hidden], #hoverCursor[hidden] { display: none; }
   .tp-hover { outline: 2px solid #4da3ff !important; outline-offset: 2px; }
   #drop { position: fixed; inset: 0; z-index: 9000; display: flex; align-items: center; justify-content: center;
           background: rgba(20, 80, 160, 0.35); border: 3px dashed #4da3ff; color: #fff; font-size: 22px;
@@ -44,66 +56,178 @@
            justify-content: center; gap: 10px; background: rgba(0,0,0,0.8); color: #fff; padding: 16px; }
   #qrBox[hidden] { display: none; }
   #qrVideo { width: min(80vw, 420px); max-height: 60vh; background: #000; border: 1px solid #888; }
+  .overlay { position: fixed; inset: 0; z-index: 9600; background: rgba(0,0,0,0.55); display: flex;
+             align-items: center; justify-content: center; padding: 16px; }
+  .overlay[hidden] { display: none; }
+  .panel { background: Canvas; color: CanvasText; border: 1px solid GrayText; border-radius: 8px;
+           padding: 14px 16px; max-width: min(760px, 94vw); max-height: 88vh; overflow: auto; text-align: left; }
+  .phead { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .phead .close { margin-left: auto; }
+  #gate, #blocked { position: fixed; inset: 0; z-index: 9800; background: Canvas; color: CanvasText;
+                    display: flex; align-items: center; justify-content: center; padding: 16px; }
+  #gate[hidden], #blocked[hidden] { display: none; }
+  #gate .panel, #blocked .panel { text-align: center; min-width: 260px; }
+  #gateCode { font-size: 18px; padding: 6px 8px; width: 10em; text-align: center; }
+  #help h3 { font-size: 14px; margin: 12px 0 4px; }
+  #help ul, #help ol { margin: 4px 0; padding-left: 20px; }
+  #help li { margin: 2px 0; }
+  #help p { margin: 4px 0; }
 </style>
 </head>
 <body>
-<div id="top">
-  <label for="code">Code</label>
-  <input id="code" maxlength="6" autocomplete="off" spellcheck="false" placeholder="ABC123">
-  <button id="connect">Connect</button>
-  <button id="ble">Bluetooth</button>
-  <button id="scanQr" hidden>Scan QR</button>
-  <span id="status">Not connected</span>
-  <span id="tpBadge" hidden>Trackpad</span>
+
+<!-- Access gate. Honest note: this is a browser-side gate on a static site, not a server block.
+     A visitor can clear cookies and site data in the browser and see the page again. -->
+<div id="gate" hidden>
+  <div class="panel">
+    <h1>Mirror Pro</h1>
+    <p>Enter the access code to open this site.</p>
+    <p><input id="gateCode" type="password" inputmode="numeric" autocomplete="off" placeholder="Access code"></p>
+    <p><button id="gateGo">Enter</button></p>
+    <p id="gateErr" class="note"></p>
+  </div>
+</div>
+<div id="blocked" hidden>
+  <div class="panel">
+    <h1>Mirror Pro</h1>
+    <p>This device is blocked because the access code was entered wrong.</p>
+    <p class="note">This is a browser-side gate on a static site, not a server block. Clearing this site's data in the browser settings removes the block.</p>
+  </div>
+</div>
+
+<div id="app" hidden>
+<header id="top">
+  <span id="title">Mirror Pro</span>
+  <span class="grp">
+    <label for="code">Code</label>
+    <input id="code" maxlength="6" autocomplete="off" spellcheck="false" placeholder="ABC123" title="The 6-character code shown on the phone">
+    <button id="connect" title="Connect to the phone over Wi-Fi">Connect</button>
+    <button id="ble" title="Connect over Bluetooth instead of Wi-Fi">Bluetooth</button>
+    <button id="scanQr" hidden title="Read the pairing code from the phone's QR with the camera">Scan QR</button>
+  </span>
+  <span id="status" title="Connection status">Not connected</span>
+  <span id="tpBadge" hidden title="Trackpad mode is on">Trackpad</span>
   <span id="stats" hidden></span>
-  <button class="linkbtn" id="statsToggle">stats</button>
-  <button class="linkbtn" id="setToggle">settings</button>
-</div>
+  <button class="linkbtn" id="statsToggle" title="Show connection speed and latency">stats</button>
+  <button class="linkbtn" id="setToggle" title="Picture and audio settings">settings</button>
+  <button class="linkbtn" id="helpToggle" title="Setup steps and help">help</button>
+  <a id="dl" class="btn" href="MirrorPro.apk" download="MirrorPro.apk" title="Download the Mirror Pro app for Android">Download APK</a>
+</header>
 
-<div id="settings" hidden>
-  <p>Settings for <span id="setMode">Bluetooth</span> mode</p>
-  <p><label>Resolution <select id="sLong">
-    <option>240</option><option>360</option><option>480</option><option>640</option><option>720</option><option>960</option><option>1080</option>
-  </select> px</label></p>
-  <p><label>Quality <input id="sQ" type="range" min="10" max="95" step="1"></label> <span id="sQv"></span></p>
-  <p><label>Max fps <input id="sFps" type="range" min="1" max="30" step="1"></label> <span id="sFpsv"></span></p>
-  <p><label><input id="sAuto" type="checkbox"> Auto-adjust</label></p>
-  <p id="sOdRow"><label><input id="sOd" type="checkbox"> Overdrive (Bluetooth)</label><br>
-    <span class="note">Pushes the Bluetooth link harder for more fps and sharpness: pipelined packets, full packet size,
-    faster auto quality, newest-frame dropping. It still will not reach HD.</span></p>
-  <p><label><input id="sAudio" type="checkbox"> Phone audio</label> <span class="note" id="sAudioNote"></span></p>
-  <p><label><input id="sTouch" type="checkbox"> Show touches</label> <span id="sTouchNote"></span></p>
-</div>
-
-<div id="stage">
-  <div id="screen" tabindex="0">
+<main id="stage">
+  <div id="screen" tabindex="0" title="Click to tap the phone, hold for a long press, drag to swipe">
     <video id="video" autoplay playsinline muted></video>
     <canvas id="canvas" hidden></canvas>
     <div id="touch"></div>
     <div id="msg">Start Mirror Pro on the phone and enter its code.</div>
   </div>
-</div>
-<div id="tpCursor" hidden>
-  <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><path d="M2 2 L2 17 L6.5 12.5 L9.5 19.5 L12 18.4 L9 11.5 L15 11.5 Z" fill="#fff" stroke="#000" stroke-width="1.5" stroke-linejoin="round"/></svg>
-</div>
+</main>
 
 <div id="bar">
-  <button data-k="back" title="Esc">Back</button>
-  <button data-k="home">Home</button>
-  <button data-k="recents">Recents</button>
-  <button data-k="notifications">Notif</button>
-  <button data-k="lock">Lock</button>
-  <button data-k="screenshot">Shot</button>
-  <label for="text">paste</label> <input id="text" placeholder="text or IME (arrows move phone caret)" autocomplete="off">
-  <button id="send">Send</button>
-  <button id="full" title="Fullscreen">Full</button>
-  <button id="rec" title="Record the mirrored picture">Rec</button>
-  <button id="rotL" title="Rotate the phone counter-clockwise">Rotate L</button>
-  <button id="rotR" title="Rotate the phone clockwise">Rotate R</button>
-  <button id="clipTo" title="Send the Chromebook clipboard to the phone">Clip &rarr;</button>
-  <button id="clipFrom" title="Copy the phone clipboard here">Clip &larr;</button>
-  <button id="fileBtn" title="Send a file to the phone's Downloads folder">File</button>
-  <input id="filePick" type="file" hidden>
+  <div class="row" id="rowMode">
+    <span class="grp" role="group" aria-label="Control mode">
+      <button id="modeTouch" class="mode on" title="Touch the video to control the phone">Touch</button>
+      <button id="modePad" class="mode" title="Use the phone screen as a trackpad for this page">Trackpad</button>
+    </span>
+    <span class="grp">
+      <button id="full" title="Fullscreen the phone picture">Full</button>
+      <button id="rotL" title="Rotate the phone counter-clockwise">Rotate L</button>
+      <button id="rotR" title="Rotate the phone clockwise">Rotate R</button>
+      <button id="rec" title="Record the mirrored picture (no sound)">Rec</button>
+      <button id="fileBtn" title="Send a file to the phone's Downloads folder">File</button>
+      <input id="filePick" type="file" hidden>
+    </span>
+  </div>
+  <div class="row" id="rowKeys">
+    <span class="grp">
+      <button data-k="back" title="Back on the phone (Esc)">Back</button>
+      <button data-k="home" title="Go to the phone's home screen">Home</button>
+      <button data-k="recents" title="Show recent apps on the phone">Recents</button>
+      <button data-k="notifications" title="Open the phone's notification shade">Notif</button>
+      <button data-k="lock" title="Lock the phone (pauses mirroring)">Lock</button>
+      <button data-k="screenshot" title="Take a screenshot on the phone">Shot</button>
+    </span>
+  </div>
+  <div class="row" id="rowType">
+    <label for="text">Type</label>
+    <input id="text" placeholder="Type here, then press Enter to send it to the phone" autocomplete="off" title="Text goes to the phone's focused field. Enter sends the text and presses the app's Send button.">
+    <button id="send" title="Send the text and press the app's Send button">Send</button>
+  </div>
+</div>
+
+<section id="clipPanel" aria-label="Phone clipboard">
+  <label for="clipBox">Phone clipboard</label>
+  <textarea id="clipBox" rows="1" readonly placeholder="Nothing read from the phone yet" title="Text from the phone's clipboard"></textarea>
+  <button id="clipRefresh" title="Read the phone clipboard again">Refresh</button>
+  <button id="clipCopy" title="Copy this text to the Chromebook clipboard">Copy</button>
+  <button id="clipTo" title="Send the Chromebook clipboard to the phone">Send to phone</button>
+  <span id="clipNote" class="note"></span>
+</section>
+
+<div id="settings" class="overlay" hidden>
+  <div class="panel">
+    <div class="phead"><b>Settings</b> <span class="note">for <span id="setMode">Bluetooth</span> mode</span> <button class="linkbtn close" data-close="settings">close</button></div>
+    <p><label>Resolution <select id="sLong">
+      <option>240</option><option>360</option><option>480</option><option>640</option><option>720</option><option>960</option><option>1080</option>
+    </select> px</label></p>
+    <p><label>Quality <input id="sQ" type="range" min="10" max="95" step="1"></label> <span id="sQv"></span></p>
+    <p><label>Max fps <input id="sFps" type="range" min="1" max="30" step="1"></label> <span id="sFpsv"></span></p>
+    <p><label><input id="sAuto" type="checkbox"> Auto-adjust</label></p>
+    <p id="sOdRow"><label><input id="sOd" type="checkbox"> Overdrive (Bluetooth)</label><br>
+      <span class="note">Pushes the Bluetooth link harder for more fps and sharpness: pipelined packets, full packet size,
+      faster auto quality, newest-frame dropping. It still will not reach HD.</span></p>
+    <p><label><input id="sAudio" type="checkbox"> Phone audio</label> <span class="note" id="sAudioNote"></span></p>
+    <p><label><input id="sTouch" type="checkbox"> Show touches</label> <span id="sTouchNote"></span></p>
+    <p><label><input id="sGateAlways" type="checkbox"> Ask for access code every time this page loads</label><br>
+      <span class="note">Off: the code is asked only on a new browser. On: the code is asked on every load.</span></p>
+  </div>
+</div>
+
+<div id="help" class="overlay" hidden>
+  <div class="panel">
+    <div class="phead"><b>Setup and help</b> <button class="linkbtn close" data-close="help">close</button></div>
+
+    <h3>Set up the phone (first time)</h3>
+    <ol>
+      <li><a id="dlHelp" class="btn" href="MirrorPro.apk" download="MirrorPro.apk">Download APK</a> &nbsp;Save the app to the phone.</li>
+      <li>Open the file on the phone and allow install from this source when Android asks. (Installing an APK from a browser needs "allow from this source".)</li>
+      <li>Open Mirror Pro. Tap <b>Start now</b> on the screen-sharing prompt (one tap per session). Allow Nearby devices for Bluetooth, notifications, and Modify system settings (for dim screen, rotate and show touches).</li>
+      <li>Tap <b>Enable control</b> and turn on "Mirror Pro control". On Samsung, if the switch is greyed out: Settings, Apps, Mirror Pro, the &#8942; menu, Allow restricted settings, then turn it on.</li>
+      <li>Open this site, type the 6-character code shown on the phone, and press <b>Connect</b>. Or press <b>Scan QR</b> and show the phone's QR to the camera.</li>
+    </ol>
+
+    <h3>Use it</h3>
+    <ul>
+      <li><b>Touch mode</b>: click the video to tap the phone, hold half a second for a long press, drag to swipe, wheel to scroll.</li>
+      <li><b>Trackpad mode</b>: press <b>Trackpad</b> here (or Trackpad mode in the phone app). The phone screen becomes a touch pad for this page: slide one finger to move the cursor, tap to click, two-finger tap to right-click, two fingers to scroll, hold then move to drag. Press <b>Touch</b> to go back.</li>
+      <li><b>Hover pointer</b>: when the mouse moves over the video, the same pointer shows on the phone screen.</li>
+      <li><b>Typing</b>: keys go to the phone's focused text field. <b>Enter</b> in the Type box sends the text and then presses the app's Send button (ChatGPT, WhatsApp, Messages and other apps). Enter in an empty box sends a plain Enter. <b>Arrow keys swipe</b>; <b>Shift+Arrow</b> or arrows typed in the Type box move the caret.</li>
+      <li><b>Phone clipboard</b>: the box under the controls shows the phone clipboard. <b>Refresh</b> reads it again, <b>Copy</b> copies it to the Chromebook, <b>Send to phone</b> sends the Chromebook clipboard to the phone. Android hides the clipboard from apps in the background: open Mirror Pro on the phone, then tap Refresh.</li>
+      <li><b>Full</b> fullscreen, <b>Rotate L / Rotate R</b> turn the phone screen, <b>Rec</b> records the picture (no sound), <b>File</b> or dropping a file on the page sends it to the phone's Downloads folder.</li>
+      <li><b>Phone audio</b> (settings, Wi-Fi only) plays the phone's media sound here. DRM-protected apps stay silent.</li>
+      <li><b>Lock</b> locks the phone and pauses mirroring. Unlock the phone and tap Resume in the app or in its notification.</li>
+      <li><b>Bluetooth mode</b> (no Wi-Fi needed): on the phone pick Bluetooth, then press <b>Bluetooth</b> here and pick <b>MirrorPro-&lt;code&gt;</b>. It is much slower than Wi-Fi. <b>Overdrive</b> (settings) pushes Bluetooth harder but still will not reach HD. Phone audio needs Wi-Fi.</li>
+      <li><b>Access code</b>: this site asks for an access code on a new browser. Settings has a switch to ask on every load. This is a browser-side gate on a static site, not a server block; clearing site data removes it.</li>
+    </ul>
+
+    <h3>Keyboard shortcuts</h3>
+    <ul>
+      <li><b>Esc</b>: Back on the phone.</li>
+      <li><b>Letters, numbers, symbols, Space</b>: type on the phone.</li>
+      <li><b>Enter</b>: send the Type box text and press the app's Send button; when the box is empty, Enter on the phone.</li>
+      <li><b>Backspace / Delete / Tab</b>: Backspace / Delete / Tab on the phone.</li>
+      <li><b>Ctrl+V</b>: paste text to the phone.</li>
+      <li><b>Arrow keys</b>: swipe up/down/left/right on the phone.</li>
+      <li><b>Shift + Arrow</b>: move the caret in the phone's focused text field.</li>
+      <li><b>Arrow keys while the Type box has focus</b>: move the caret in the phone's focused text field.</li>
+      <li>While the code box or a settings control has focus, keys work on that control as usual.</li>
+    </ul>
+
+    <h3>Relay (TURN)</h3>
+    <p class="note">Only needed when a network blocks direct peer-to-peer (school or work Wi-Fi, VPN, mobile data). Use your own TURN server, e.g. a free Metered or Cloudflare TURN key.</p>
+    <p>URLs <input id="rUrls" size="50" placeholder="turn:example.com:443?transport=tcp"></p>
+    <p>Username <input id="rU" size="20"> Password <input id="rP" size="20" type="password"> <button id="rSave">Save</button></p>
+  </div>
 </div>
 
 <div id="drop" hidden>Drop a file to send it to the phone</div>
@@ -112,69 +236,90 @@
   <p id="qrMsg">Point the Chromebook camera at the QR on the phone.</p>
   <button id="qrCancel">Cancel</button>
 </div>
-
-<details>
-  <summary>Install and use</summary>
-  <ol>
-    <li>On the phone, download the app: <a id="dl" href="https://github.com/csardas223/MirrorPro/releases/latest/download/MirrorPro.apk">MirrorPro.apk</a>.</li>
-    <li>Open the file and allow installs from this source (Chrome or My Files) when asked.</li>
-    <li>Open Mirror Pro. It starts mirroring by itself: tap <b>Start now</b> on the screen-sharing prompt (the one required tap). Allow Nearby devices for Bluetooth, notifications, and Modify system settings (for dim screen, rotate and show touches). Mirroring keeps running in the background until you tap Stop.</li>
-    <li>Tap Enable control and turn on "Mirror Pro control". On Samsung, if the switch is greyed out: Settings, Apps, Mirror Pro, the &#8942; menu, Allow restricted settings, then turn it on. Taps, swipes, typing, Back/Home and Trackpad mode need this.</li>
-    <li>On the Chromebook, open this page. Type the 6-character code shown on the phone (or open the link in the phone's QR, or use <b>Scan QR</b>) and press Connect.</li>
-    <li>Bluetooth mode (no Wi-Fi needed, for school networks and VPNs): on the phone pick Bluetooth, then press <b>Bluetooth</b> here and pick <b>MirrorPro-&lt;code&gt;</b>. It is much slower than Wi-Fi; change resolution, quality and fps under settings. <b>Overdrive</b> squeezes more out of Bluetooth but still will not reach HD. Phone audio needs Wi-Fi.</li>
-    <li>Lock: the Lock button here locks the phone, which pauses mirroring (newer Android stops screen sharing when the phone locks). The connection stays up: unlock the phone and tap "Tap to resume mirroring" in its notifications (or Resume in the app).</li>
-  </ol>
-  <p><b>Mouse:</b> click to tap, hold half a second for a long press, drag to swipe, wheel to scroll. <b>Keyboard:</b> typing goes straight to the phone's focused text field. <b>Arrow keys swipe</b> up/down/left/right on the phone. To move the caret in the phone's text field instead, hold <b>Shift</b> with the arrow key, or click the <b>paste</b> box first (arrow keys there move the phone's caret). Esc is Back. For long text or IME input, use the paste box and Send. Both devices on the same Wi-Fi works best.</p>
-  <p><b>Full</b> toggles fullscreen. <b>Rotate L / Rotate R</b> turn the phone's screen (needs Modify system settings on the phone). <b>Rec</b> records the mirrored picture and downloads it as a video file (picture only, no sound). <b>Clip &rarr;</b> sends the Chromebook clipboard to the phone; <b>Clip &larr;</b> copies the phone clipboard here (Android may hide it while Mirror Pro is in the background). <b>File</b> or dropping a file on this page sends it to the phone's Downloads folder. <b>Phone audio</b> under settings plays the phone's media sound here (Wi-Fi only; DRM-protected apps stay silent).</p>
-  <p><b>QR:</b> the phone shows a QR with the pairing link. If this browser supports the camera barcode detector, <b>Scan QR</b> reads it with the Chromebook camera; any other camera app can read the link too.</p>
-</details>
-
-<details>
-  <summary>Keyboard shortcuts</summary>
-  <ul>
-    <li><b>Esc</b>: Back on the phone.</li>
-    <li><b>Letters, numbers, symbols, Space</b>: type on the phone.</li>
-    <li><b>Enter</b>: send the paste box text; when the box is empty, Enter on the phone.</li>
-    <li><b>Backspace / Delete / Tab</b>: Backspace / Delete / Tab on the phone.</li>
-    <li><b>Ctrl+V</b>: paste text to the phone.</li>
-    <li><b>Arrow keys</b>: swipe up/down/left/right on the phone (a fast swipe over about 40% of the screen).</li>
-    <li><b>Shift + Arrow</b>: move the caret in the phone's focused text field.</li>
-    <li><b>Arrow keys while the paste box has focus</b>: move the caret in the phone's focused text field.</li>
-    <li>While the code box or a settings control has focus, keys work on that control as usual.</li>
-  </ul>
-</details>
-
-<details>
-  <summary>Trackpad mode</summary>
-  <p>Turn the phone's screen into a touch pad for this page. On the phone, open Mirror Pro, make sure mirroring is on, and tap <b>Trackpad mode</b>. A cursor appears on this page.</p>
-  <ul>
-    <li><b>Move</b>: slide one finger.</li>
-    <li><b>Click</b>: tap.</li>
-    <li><b>Right-click</b>: quick two-finger tap.</li>
-    <li><b>Scroll</b>: slide two fingers up or down.</li>
-    <li><b>Drag</b>: press and hold for about half a second, then move; or tap, then quickly touch again and move.</li>
-    <li><b>Exit</b>: tap Exit on the phone (or press Back).</li>
-  </ul>
-  <p>The cursor clicks the real controls on this page: buttons, checkboxes, settings, sliders, selects and links, and it scrolls the page. Over the video area it only shows a dot: in trackpad mode the phone is the input device, so it does not send a tap back to itself. Trackpad mode works in both Wi-Fi and Bluetooth mode.</p>
-</details>
-
-<details>
-  <summary>Bluetooth overdrive</summary>
-  <p>Overdrive is a Bluetooth-only setting. It tries to get more frames and a sharper picture out of the BLE link: it re-asserts the 2M radio mode, keeps several packets in flight instead of waiting for each one, uses the full negotiated packet size, lets auto-adjust raise quality higher, refreshes a still screen a little sooner, and always drops to the newest frame when the link falls behind. It cannot change the basic speed of Bluetooth: it still will not reach HD. Normal Bluetooth mode is unchanged when Overdrive is off.</p>
-</details>
-
-<details>
-  <summary>Relay (TURN)</summary>
-  <p>Only needed when a network blocks direct peer-to-peer (school/work Wi-Fi, VPN, mobile data). Use your own TURN server, e.g. a free Metered or Cloudflare TURN key.</p>
-  <p>URLs <input id="rUrls" size="50" placeholder="turn:example.com:443?transport=tcp"></p>
-  <p>Username <input id="rU" size="20"> Password <input id="rP" size="20" type="password"> <button id="rSave">Save</button></p>
-</details>
-
+<div id="tpCursor" hidden>
+  <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><path d="M4.99 3.35 Q4 2.5 4 1.2 L4 15.7 Q4 17 4.98 16.15 L6.92 14.45 Q7.9 13.6 8.4 14.8 L9.9 18.4 Q10.4 19.6 11.59 19.08 L11.71 19.02 Q12.9 18.5 12.39 17.3 L10.91 13.8 Q10.4 12.6 11.7 12.6 L14.5 12.6 Q15.8 12.6 14.81 11.76 Z" fill="#FF8A1E" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>
+</div>
+<div id="hoverCursor" hidden>
+  <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><path d="M4.99 3.35 Q4 2.5 4 1.2 L4 15.7 Q4 17 4.98 16.15 L6.92 14.45 Q7.9 13.6 8.4 14.8 L9.9 18.4 Q10.4 19.6 11.59 19.08 L11.71 19.02 Q12.9 18.5 12.39 17.3 L10.91 13.8 Q10.4 12.6 11.7 12.6 L14.5 12.6 Q15.8 12.6 14.81 11.76 Z" fill="#FF8A1E" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>
+</div>
+</div>
 <script>
 (function () {
   "use strict";
 
-  var SERVER = "wss://0.peerjs.com:443/peerjs?key=peerjs";
+  var $ = function (id) { return document.getElementById(id); };
+
+  // ---------------- access gate ----------------
+  // Honest note: this is a browser-side gate on a static site. It is NOT a server block: the code
+  // is checked in this page, and a visitor can clear cookies and site data in the browser to see
+  // the page again. A wrong first try on a new device sets a long-lived cookie AND a localStorage
+  // flag, so the same browser stays blocked. A device that already passed is never blocked for a
+  // wrong entry (so the owner's Chromebook is safe when "ask every load" is on).
+  var GATE_CODE = "81718271";
+  var GATE_COOKIE = "mp_access=ok; Max-Age=315360000; Path=/; SameSite=Lax";
+  var BLOCK_COOKIE = "mp_block=1; Max-Age=315360000; Path=/; SameSite=Lax";
+  function cookieHas(name, val) {
+    try {
+      var parts = document.cookie ? document.cookie.split("; ") : [];
+      for (var i = 0; i < parts.length; i++) {
+        var kv = parts[i].split("=");
+        if (kv[0] === name && (val == null || kv[1] === val)) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+  function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+  // A browser that already used Mirror Pro before this gate existed (it saved a pairing code)
+  // counts as passed, so the owner's Chromebook is not locked out.
+  function priorUser() { return (lsGet("mirrorpro.code") || "").length === 6; }
+  function gatePassed() { return cookieHas("mp_access", "ok") || lsGet("mp_access") === "ok" || priorUser(); }
+  function gateBlocked() { return cookieHas("mp_block", "1") || lsGet("mp_block") === "1"; }
+  function gateAlways() { return lsGet("mp_gate_always") === "1"; }
+  function markPassed() { try { document.cookie = GATE_COOKIE; } catch (e) {} lsSet("mp_access", "ok"); }
+  function markBlocked() {
+    try { document.cookie = BLOCK_COOKIE; } catch (e) {}
+    lsSet("mp_block", "1");
+    // Cache-busting: put a fresh query in the address so a cached copy of the page is not reused.
+    try { if (history.replaceState) history.replaceState(null, "", location.pathname + "?blocked=" + Date.now() + location.hash); } catch (e) {}
+  }
+  function showBlocked() {
+    document.title = "Mirror Pro - blocked";
+    $("gate").hidden = true;
+    $("app").hidden = true;
+    $("blocked").hidden = false;
+  }
+  function askGate() {
+    $("app").hidden = true;
+    $("blocked").hidden = true;
+    $("gate").hidden = false;
+    var inp = $("gateCode"), err = $("gateErr");
+    err.textContent = "";
+    inp.value = "";
+    try { inp.focus(); } catch (e) {}
+    function submit() {
+      var v = inp.value.replace(/\s+/g, "");
+      if (v === GATE_CODE) {
+        markPassed();
+        $("gate").hidden = true;
+        startApp();
+        return;
+      }
+      if (gatePassed()) { err.textContent = "Wrong code. Try again."; try { inp.select(); } catch (e) {} return; }
+      markBlocked();
+      showBlocked();
+    }
+    $("gateGo").onclick = submit;
+    inp.onkeydown = function (e) { if (e.key === "Enter") { e.preventDefault(); submit(); } };
+  }
+  if (gateBlocked()) showBlocked();
+  else if (!gatePassed() || gateAlways()) askGate();
+  else { if (!cookieHas("mp_access", "ok")) markPassed(); startApp(); }
+
+  function startApp() {
+    $("app").hidden = false;
+
+    var SERVER = "wss://0.peerjs.com:443/peerjs?key=peerjs";
   var ICE = [
     { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302", "stun:stun2.l.google.com:19302"] },
     { urls: ["stun:stun.cloudflare.com:3478", "stun:global.stun.twilio.com:3478"] },
@@ -184,12 +329,26 @@
   try { var R = JSON.parse(localStorage.getItem("mp_relay") || "null"); if (R && R.urls) ICE.push({ urls: R.urls.split(/[\s,]+/).filter(Boolean), username: R.u, credential: R.p }); } catch (e) {}
   var CONNECT_TIMEOUT = 35000;
 
-  var $ = function (id) { return document.getElementById(id); };
   var codeEl = $("code"), connectBtn = $("connect"), statusEl = $("status"), statsEl = $("stats");
   var screen = $("screen"), video = $("video"), canvas = $("canvas"), msgEl = $("msg"), textEl = $("text");
   var bleBtn = $("ble");
 
-  var ws = null, pc = null, dc = null, hbTimer = null, pingTimer = null, statsTimer = null, timeoutTimer = null, retryTimer = null;
+  // Cast view: the phone picture fills the stage as much as possible without cropping
+  // (letterboxed when the window is wider or taller than the phone shape).
+  var aspect = 9 / 22;
+  function fitScreen() {
+    var st = $("stage");
+    var aw = st.clientWidth, ah = st.clientHeight;
+    if (!aw || !ah) return;
+    var w = aw, h = w / aspect;
+    if (h > ah) { h = ah; w = h * aspect; }
+    screen.style.width = Math.max(1, Math.floor(w)) + "px";
+    screen.style.height = Math.max(1, Math.floor(h)) + "px";
+  }
+  window.addEventListener("resize", fitScreen);
+  fitScreen();
+
+  var ws = null, pc = null, dc = null, dcBulk = null, hbTimer = null, pingTimer = null, statsTimer = null, timeoutTimer = null, retryTimer = null;
   var myId = "", dst = "", connId = "", pendingCands = [], remoteSet = false;
   var wanted = false, wasConnected = false, retries = 0;
   var info = null, rtt = null, controlOff = false;
@@ -298,6 +457,10 @@
     dc.onopen = onCtlOpen;
     dc.onmessage = onCtlMessage;
     dc.onclose = function () { clearInterval(pingTimer); };
+    // A second channel for big things (file chunks, phone audio) so control messages never queue behind them.
+    dcBulk = pc.createDataChannel("blk", { ordered: true });
+    dcBulk.binaryType = "arraybuffer";
+    dcBulk.onmessage = onBulkMessage;
 
     var myPc = pc;
     pc.ontrack = function (ev) {
@@ -353,8 +516,9 @@
     clearInterval(pingTimer); clearInterval(statsTimer); clearInterval(hbTimer);
     if (sendLeave && dst) wsSend({ type: "LEAVE", dst: dst });
     stopRecIfAny();
-    stopAudio(); tpShow(false);
+    stopAudio(); tpShow(false); hoverHide();
     if (dc) { try { dc.close(); } catch (e) {} dc = null; }
+    if (dcBulk) { try { dcBulk.close(); } catch (e) {} dcBulk = null; }
     if (pc) { try { pc.close(); } catch (e) {} pc = null; }
     if (ws) { var w = ws; ws = null; try { w.close(); } catch (e) {} }
     video.srcObject = null;
@@ -384,12 +548,17 @@
   function onCtlOpen() {
     sendCfg();
     sendAudioState();
+    refreshClipboard();
     var id = 0;
     pingTimer = setInterval(function () { send({ t: "ping", id: ++id, ts: performance.now() }); }, 1000);
   }
 
   function onCtlMessage(ev) {
     if (typeof ev.data === "string") { onPhoneJson(ev.data); return; }
+    if (ev.data instanceof ArrayBuffer) onPhoneBinary(new Uint8Array(ev.data));
+  }
+  // Bulk channel: phone audio (binary) arrives here; text is ignored.
+  function onBulkMessage(ev) {
     if (ev.data instanceof ArrayBuffer) onPhoneBinary(new Uint8Array(ev.data));
   }
 
@@ -411,11 +580,13 @@
     if (m.t === "pong" && typeof m.ts === "number") rtt = Math.round(performance.now() - m.ts);
     else if (m.t === "info") {
       info = m;
-      if (m.w > 0 && m.h > 0) screen.style.aspectRatio = m.w + " / " + m.h;
+      if (m.w > 0 && m.h > 0) { aspect = m.w / m.h; fitScreen(); }
       controlOff = m.control === false;
       if (typeof m.tp === "boolean") tpShow(m.tp);
       if (linkOpen() && (bleOn || (pc && pc.connectionState === "connected"))) setStatus(connectedStatus());
       setMsg(infoMsg(msgEl.textContent === "Waiting for picture" ? "Waiting for picture" : ""));
+    } else if (m.t === "tp_err") {
+      setStatus(m.m === "control_off" ? "Turn on Enable control on the phone to use Trackpad mode" : "Open Trackpad mode in the Mirror Pro app on the phone");
     } else if (m.t === "touches") {
       $("sTouchNote").textContent = m.phone === false ? "(this phone doesn't allow showing its own taps; browser touches still show)" : "";
     } else if (m.t === "error" && m.m === "control_off") {
@@ -449,8 +620,9 @@
   var BLE_FRAME = "8a1f0002-4d50-4f52-9a3c-6d6972726f72";
   var BLE_CTL = "8a1f0003-4d50-4f52-9a3c-6d6972726f72";
   var BLE_INFO = "8a1f0004-4d50-4f52-9a3c-6d6972726f72";
+  var BLE_BULK = "8a1f0005-4d50-4f52-9a3c-6d6972726f72";
   var BLE_OFF_MSG = "Bluetooth isn't available in this browser (school admins can turn it off).";
-  var bleOn = false, bleDev = null, bleCtl = null, bleQ = Promise.resolve(), blePending = 0, bleWanted = false, bleRetries = 0;
+  var bleOn = false, bleDev = null, bleCtl = null, bleBulk = null, bleQ = Promise.resolve(), blePending = 0, bleBulkQ = Promise.resolve(), bleBulkPending = 0, bleWanted = false, bleRetries = 0;
   var fr = { id: -1, count: 0, got: 0, parts: null, done: true };
   var decoding = false, nextBlob = null, ctx2d = null;
   var bleFrames = 0, bleBytes = 0, bleStatAt = 0, blePing = null;
@@ -497,11 +669,13 @@
       return server.getPrimaryService(BLE_SERVICE);
     }).then(function (s) {
       svc = s;
-      return Promise.all([s.getCharacteristic(BLE_FRAME), s.getCharacteristic(BLE_CTL), s.getCharacteristic(BLE_INFO)]);
+      return Promise.all([s.getCharacteristic(BLE_FRAME), s.getCharacteristic(BLE_CTL), s.getCharacteristic(BLE_INFO), s.getCharacteristic(BLE_BULK).catch(function () { return null; })]);
     }).then(function (c) {
       if (dev !== bleDev) return;
       bleCtl = c[1];
+      bleBulk = c[3] || null;
       bleQ = Promise.resolve(); blePending = 0;
+      bleBulkQ = Promise.resolve(); bleBulkPending = 0;
       fr = { id: -1, count: 0, got: 0, parts: null, done: true };
       c[0].addEventListener("characteristicvaluechanged", onFrameChunk);
       c[2].addEventListener("characteristicvaluechanged", function (ev) { onPhoneJson(new TextDecoder().decode(ev.target.value)); });
@@ -519,6 +693,7 @@
         blePing = setInterval(function () { if (statsOn) send({ t: "ping", id: ++id, ts: performance.now() }); }, 2000);
         bleStatAt = performance.now(); bleFrames = 0; bleBytes = 0;
         startStats();
+        refreshClipboard();
       });
     }).catch(function (e) {
       if (dev !== bleDev) return;
@@ -528,6 +703,7 @@
 
   function onBleGone() {
     bleCtl = null;
+    bleBulk = null;
     clearInterval(blePing);
     if (!bleWanted) return;
     if (bleRetries < 3) {
@@ -549,8 +725,8 @@
     bleWanted = false;
     clearInterval(blePing); clearInterval(statsTimer);
     stopRecIfAny();
-    stopAudio(); tpShow(false);
-    var d = bleDev; bleDev = null; bleCtl = null;
+    stopAudio(); tpShow(false); hoverHide();
+    var d = bleDev; bleDev = null; bleCtl = null; bleBulk = null;
     if (d) { try { d.removeEventListener("gattserverdisconnected", onBleGone); if (d.gatt.connected) d.gatt.disconnect(); } catch (e) {} }
     bleOn = false;
     canvas.hidden = true; video.hidden = false;
@@ -570,6 +746,7 @@
     if (!c) return;
     if (o.t === "move" && blePending > 2) return;
     if (o.t === "tp" && o.a === "move" && blePending > 2) return;
+    if (o.t === "hover" && blePending > 1) return;
     var data = new TextEncoder().encode(JSON.stringify(o));
     blePending++;
     bleQ = bleQ.then(function () {
@@ -580,16 +757,18 @@
   }
 
   // Same as bleSend but returns a promise, so file chunks go one at a time.
+  // File data uses the BULK characteristic when the phone has one, with its own queue,
+  // so control messages (taps, typing, hover) never wait behind file chunks.
   function bleSendWait(o) {
-    var c = bleCtl;
+    var c = bleBulk || bleCtl;
     if (!c) return Promise.resolve();
     var data = new TextEncoder().encode(JSON.stringify(o));
-    blePending++;
-    var p = bleQ.then(function () {
-      if (c !== bleCtl) return;
+    bleBulkPending++;
+    var p = bleBulkQ.then(function () {
+      if (c !== (bleBulk || bleCtl)) return;
       return c.writeValueWithoutResponse ? c.writeValueWithoutResponse(data) : c.writeValue(data);
-    }).catch(function () {}).then(function () { blePending--; });
-    bleQ = p;
+    }).catch(function () {}).then(function () { bleBulkPending--; });
+    bleBulkQ = p;
     return p;
   }
 
@@ -621,7 +800,7 @@
         ctx2d.drawImage(bmp, 0, 0);
         bleFrames++;
         if (msgEl.textContent === "Waiting for picture") setMsg("");
-        if (!info) screen.style.aspectRatio = bmp.width + " / " + bmp.height;
+        if (!info) { aspect = bmp.width / bmp.height; fitScreen(); }
       }
       if (bmp.close) bmp.close();
     }).catch(function () {}).then(function () {
@@ -708,7 +887,17 @@
   }
   [sLong, sQ, sFps, sAuto, sOd].forEach(function (el) { el.addEventListener("change", onCfgInput); });
   [sQ, sFps].forEach(function (el) { el.addEventListener("input", function () { $("sQv").textContent = sQ.value; $("sFpsv").textContent = sFps.value; }); });
-  $("setToggle").onclick = function () { var p = $("settings"); p.hidden = !p.hidden; };
+  $("setToggle").onclick = function () { var p = $("settings"); p.hidden = !p.hidden; if (!p.hidden) $("help").hidden = true; };
+  $("helpToggle").onclick = function () { var p = $("help"); p.hidden = !p.hidden; if (!p.hidden) $("settings").hidden = true; };
+  Array.prototype.forEach.call(document.querySelectorAll(".overlay .close"), function (b) {
+    b.onclick = function () { $(b.getAttribute("data-close")).hidden = true; };
+  });
+  var sGateAlways = $("sGateAlways");
+  sGateAlways.checked = gateAlways();
+  sGateAlways.addEventListener("change", function () {
+    lsSet("mp_gate_always", sGateAlways.checked ? "1" : "0");
+    setStatus(sGateAlways.checked ? "Access code will be asked on every load" : "Access code asked only on a new browser");
+  });
   sAudio.addEventListener("change", function () {
     audioPref = sAudio.checked;
     try { localStorage.setItem("mp_audio", audioPref ? "1" : "0"); } catch (e) {}
@@ -755,47 +944,67 @@
 
   // ---------------- clipboard, files, rotate, fullscreen, recording ----------------
 
+  // ---------------- phone clipboard panel ----------------
+
+  var clipBox = $("clipBox"), clipNote = $("clipNote");
+  function refreshClipboard() {
+    if (!linkOpen()) { clipNote.textContent = "Connect first"; return; }
+    send({ t: "clip_get" });
+    clipNote.textContent = "Reading the phone clipboard...";
+  }
+  $("clipRefresh").onclick = refreshClipboard;
   $("clipTo").onclick = function () {
     if (!linkOpen()) { setStatus("Connect first"); return; }
     if (!navigator.clipboard || !navigator.clipboard.readText) { setStatus("Clipboard read is not available in this browser"); return; }
     navigator.clipboard.readText().then(function (s) {
       if (!s) { setStatus("The Chromebook clipboard is empty"); return; }
       send({ t: "clip", s: s });
+      setStatus("Sent the Chromebook clipboard to the phone");
     }).catch(function () { setStatus("Allow clipboard access in the browser"); });
   };
-  $("clipFrom").onclick = function () {
-    if (!linkOpen()) { setStatus("Connect first"); return; }
-    send({ t: "clip_get" });
-    setStatus("Reading the phone clipboard");
-  };
-  function onPhoneClip(m) {
-    if (!m.ok || !m.s) { setStatus("The phone clipboard is empty or hidden by Android"); return; }
+  $("clipCopy").onclick = function () {
+    var s = clipBox.value;
+    if (!s) { clipNote.textContent = "Nothing to copy yet. Tap Refresh first."; return; }
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(m.s).then(function () { setStatus("Phone clipboard copied here"); }).catch(function () { clipFallback(m.s); });
-    } else clipFallback(m.s);
-  }
+      navigator.clipboard.writeText(s).then(function () { clipNote.textContent = "Copied to the Chromebook clipboard"; }).catch(function () { clipFallback(s); });
+    } else clipFallback(s);
+  };
   function clipFallback(s) {
-    var t = document.createElement("textarea");
-    t.value = s; t.style.position = "fixed"; t.style.opacity = "0";
-    document.body.appendChild(t); t.select();
-    var ok = false; try { ok = document.execCommand("copy"); } catch (e) {}
-    t.remove();
-    if (ok) setStatus("Phone clipboard copied here");
-    else { textEl.value = s; setStatus("Phone clipboard is in the paste box (press Ctrl+C)"); }
+    var ok = false;
+    try { clipBox.focus(); clipBox.select(); ok = document.execCommand("copy"); } catch (e) {}
+    if (ok) { clipNote.textContent = "Copied to the Chromebook clipboard"; return; }
+    textEl.value = s;
+    clipNote.textContent = "Copy is blocked here. The text is in the Type box: press Ctrl+C.";
   }
+  function onPhoneClip(m) {
+    if (m.ok && m.s) {
+      clipBox.value = m.s;
+      clipNote.textContent = "Updated from the phone";
+      setStatus("Phone clipboard read");
+    } else {
+      clipBox.value = "";
+      clipNote.textContent = "Android hides the clipboard from apps in the background. Open Mirror Pro on the phone, then tap Refresh.";
+      setStatus("The phone clipboard is empty or hidden by Android");
+    }
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && linkOpen()) refreshClipboard();
+  });
 
   function b64encode(u8) {
     var s = "";
     for (var i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
     return btoa(s);
   }
+  // Big messages (file header, chunks, file_end) go on the bulk channel so control stays fast.
   function sendWait(o) {
     if (bleOn) return bleSendWait(o);
     return new Promise(function (resolve) {
       (function go() {
-        if (!dc || dc.readyState !== "open") { resolve(); return; }
-        if (dc.bufferedAmount > 512 * 1024) { setTimeout(go, 40); return; }
-        try { dc.send(JSON.stringify(o)); } catch (e) {}
+        var c = dcBulk && dcBulk.readyState === "open" ? dcBulk : (dc && dc.readyState === "open" ? dc : null);
+        if (!c) { resolve(); return; }
+        if (c.bufferedAmount > 512 * 1024) { setTimeout(go, 40); return; }
+        try { c.send(JSON.stringify(o)); } catch (e) {}
         resolve();
       })();
     });
@@ -823,7 +1032,7 @@
       var total = Math.ceil(bytes.length / chunk);
       var i = 0;
       setStatus("Sending " + file.name + " 0%" + (bleOn ? " (Bluetooth is slow)" : ""));
-      send({ t: "file", id: id, name: file.name, mime: file.type || "application/octet-stream", size: bytes.length });
+      sendWait({ t: "file", id: id, name: file.name, mime: file.type || "application/octet-stream", size: bytes.length });
       (function next() {
         if (i >= total) {
           sendWait({ t: "file_end", id: id }).then(function () { setStatus("File sent: " + file.name + " (saving on the phone)"); });
@@ -861,10 +1070,14 @@
 
   $("full").onclick = function () {
     if (document.fullscreenElement) { document.exitFullscreen().catch(function () {}); return; }
-    if (screen.requestFullscreen) screen.requestFullscreen().catch(function () { setStatus("Fullscreen was blocked"); });
+    var el = $("stage");
+    if (el.requestFullscreen) el.requestFullscreen().catch(function () { setStatus("Fullscreen was blocked"); });
     else setStatus("Fullscreen is not available in this browser");
   };
-  document.addEventListener("fullscreenchange", function () { $("full").textContent = document.fullscreenElement ? "Exit full" : "Full"; });
+  document.addEventListener("fullscreenchange", function () {
+    $("full").textContent = document.fullscreenElement ? "Exit full" : "Full";
+    fitScreen();
+  });
 
   var rec = null, recChunks = [], recTimer = null;
   function recStart() {
@@ -1011,14 +1224,29 @@
   var tpCursor = $("tpCursor"), tpBadge = $("tpBadge");
   var tpOn = false, tpX = 0, tpY = 0, tpPlaced = false, tpDrag = null, tpHover = null;
 
+  function setModeUi() {
+    $("modeTouch").className = "mode" + (tpOn ? "" : " on");
+    $("modePad").className = "mode" + (tpOn ? " on" : "");
+    if (tpOn) hoverHide();
+  }
   function tpShow(on) {
     tpOn = !!on;
     tpCursor.hidden = !tpOn;
     tpBadge.hidden = !tpOn;
+    setModeUi();
     if (!tpOn) { tpUnhover(); tpDrag = null; return; }
     if (!tpPlaced) { tpX = window.innerWidth / 2; tpY = window.innerHeight / 2; tpPlaced = true; }
     tpPlace();
   }
+  $("modePad").onclick = function () {
+    if (!linkOpen()) { setStatus("Connect first"); return; }
+    send({ t: "tp_open" });
+    setStatus("Opening Trackpad mode on the phone");
+  };
+  $("modeTouch").onclick = function () {
+    if (tpOn && linkOpen()) send({ t: "tp_close" });
+    setStatus(tpOn ? "Closing Trackpad mode" : "Touch mode: click the video to tap the phone");
+  };
   function tpTarget(el) {
     if (!el) return null;
     if (el.closest) {
@@ -1031,7 +1259,7 @@
     if (tpHover) { tpHover.classList.remove("tp-hover"); tpHover = null; }
   }
   function tpPlace() {
-    tpCursor.style.transform = "translate(" + Math.round(tpX) + "px," + Math.round(tpY) + "px)";
+    tpCursor.style.transform = "translate(" + Math.round(tpX - 4) + "px," + Math.round(tpY - 2.5) + "px)";
     var el = document.elementFromPoint(tpX, tpY);
     var t = (el && !screen.contains(el)) ? tpTarget(el) : null;
     if (t !== tpHover) { tpUnhover(); if (t) { t.classList.add("tp-hover"); tpHover = t; } }
@@ -1165,7 +1393,7 @@
   var DRAG_PX = 8, LONG_MS = 500, MOVE_MS_WIFI = 16, MOVE_MS_BLE = 50; // ~20 Hz moves over Bluetooth
 
   screen.addEventListener("pointerdown", function (e) {
-    if (e.button !== 0 || ptr) return;
+    if (e.button !== 0 || ptr || tpOn) return;
     var p = norm(e.clientX, e.clientY);
     if (!p.inside) return;
     e.preventDefault();
@@ -1221,6 +1449,52 @@
   screen.addEventListener("pointercancel", function (e) { endPointer(e, true); });
   screen.addEventListener("contextmenu", function (e) { e.preventDefault(); });
 
+  // ---------------- hover pointer (mirror the mouse onto the phone screen) ----------------
+
+  var hoverEl = $("hoverCursor");
+  var hoverOn = false, hoverLast = 0, hoverIdle = null, hoverPending = null, hoverSendTimer = null;
+  function hoverHide() {
+    if (hoverSendTimer) { clearTimeout(hoverSendTimer); hoverSendTimer = null; }
+    if (hoverIdle) { clearTimeout(hoverIdle); hoverIdle = null; }
+    hoverPending = null;
+    if (hoverEl) hoverEl.hidden = true;
+    screen.classList.remove("hovering");
+    if (hoverOn) { hoverOn = false; if (linkOpen()) send({ t: "hover", on: false }); }
+  }
+  function hoverShowAt(clientX, clientY) {
+    if (tpOn || !linkOpen()) { hoverHide(); return; }
+    var p = norm(clientX, clientY);
+    if (!p.inside) { hoverHide(); return; }
+    hoverEl.hidden = false;
+    hoverEl.style.transform = "translate(" + Math.round(clientX - 4) + "px," + Math.round(clientY - 2.5) + "px)";
+    screen.classList.add("hovering");
+    hoverOn = true;
+    hoverPending = { x: r4(p.x), y: r4(p.y) };
+    var gap = bleOn ? 80 : 30;
+    var now = performance.now();
+    if (now - hoverLast >= gap) {
+      hoverLast = now;
+      send({ t: "hover", x: hoverPending.x, y: hoverPending.y });
+      hoverPending = null;
+    } else if (!hoverSendTimer) {
+      hoverSendTimer = setTimeout(function () {
+        hoverSendTimer = null;
+        if (!hoverOn || !hoverPending) return;
+        hoverLast = performance.now();
+        send({ t: "hover", x: hoverPending.x, y: hoverPending.y });
+        hoverPending = null;
+      }, gap - (now - hoverLast));
+    }
+    if (hoverIdle) clearTimeout(hoverIdle);
+    hoverIdle = setTimeout(function () { hoverIdle = null; hoverHide(); }, 400);
+  }
+  screen.addEventListener("pointermove", function (e) {
+    if (e.pointerType === "touch") return;
+    if (ptr) { hoverHide(); return; }
+    hoverShowAt(e.clientX, e.clientY);
+  });
+  screen.addEventListener("pointerleave", function () { hoverHide(); });
+
   // Wheel: accumulate and send at most ~8 per second.
   var wheelAcc = 0, wheelPos = null, wheelTimer = null;
   screen.addEventListener("wheel", function (e) {
@@ -1243,9 +1517,13 @@
     b.addEventListener("click", function () { send({ t: "key", k: b.getAttribute("data-k") }); });
   });
 
+  // Send the typed text, then trigger the app's send action on the phone (ChatGPT, WhatsApp, Messages...).
   function sendText() {
     var s = textEl.value;
-    if (s) { send({ t: "text", s: s }); textEl.value = ""; }
+    if (!s) return;
+    send({ t: "text", s: s });
+    send({ t: "key", k: "send" });
+    textEl.value = "";
   }
   $("send").onclick = sendText;
 
@@ -1281,6 +1559,10 @@
     }
   });
   document.addEventListener("keydown", function (e) {
+    if (!$("settings").hidden || !$("help").hidden) {
+      if (e.key === "Escape") { $("settings").hidden = true; $("help").hidden = true; }
+      return;
+    }
     if (inField(e.target) || e.isComposing) return;
     if (e.key === "Escape") { e.preventDefault(); send({ t: "key", k: "back" }); return; }
     if (!linkOpen() || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1315,6 +1597,7 @@
       setTimeout(function () { if (!wanted && !bleOn) connect(); }, 400);
     }
   })();
+  } // end startApp
 })();
 </script>
 <script>(function(){var g=function(i){return document.getElementById(i)};try{var R=JSON.parse(localStorage.getItem("mp_relay")||"null");if(R){g("rUrls").value=R.urls||"";g("rU").value=R.u||"";g("rP").value=R.p||"";}}catch(e){}

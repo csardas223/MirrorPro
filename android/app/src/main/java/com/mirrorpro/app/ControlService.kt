@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Path
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.os.Handler
@@ -49,6 +50,10 @@ class ControlService : AccessibilityService() {
 
     private val main = Handler(Looper.getMainLooper())
 
+    // Hover pointer overlay (shown on the phone while the Chromebook mouse is over the picture).
+    private var hoverOverlay: HoverOverlay? = null
+    private val hideHoverRunnable = Runnable { hoverOverlay?.hide() }
+
     // Drag state (continued strokes).
     private var dragStroke: GestureDescription.StrokeDescription? = null
     private var dragBusy = false
@@ -66,13 +71,29 @@ class ControlService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        cleanupOverlay()
         instance = null
         super.onDestroy()
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
+        cleanupOverlay()
         instance = null
         return super.onUnbind(intent)
+    }
+
+    private fun cleanupOverlay() {
+        try { main.removeCallbacks(hideHoverRunnable) } catch (_: Throwable) {}
+        try { hoverOverlay?.destroy() } catch (_: Throwable) {}
+        hoverOverlay = null
+    }
+
+    /** Hide the hover pointer now (called when mirroring stops). Any thread. */
+    fun hideHover() {
+        main.post {
+            main.removeCallbacks(hideHoverRunnable)
+            hoverOverlay?.hide()
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -117,6 +138,17 @@ class ControlService : AccessibilityService() {
             "key" -> key(m.optString("k"))
             "text" -> typeText(m.optString("s"))
             "ime" -> typeText(m.optString("s"))
+            "hover" -> {
+                val ov = hoverOverlay ?: HoverOverlay(this).also { hoverOverlay = it }
+                if (m.optBoolean("on", true)) {
+                    ov.show(m.optDouble("x", 0.5).toFloat(), m.optDouble("y", 0.5).toFloat())
+                    main.removeCallbacks(hideHoverRunnable)
+                    main.postDelayed(hideHoverRunnable, 1500)
+                } else {
+                    main.removeCallbacks(hideHoverRunnable)
+                    ov.hide()
+                }
+            }
         }
     }
 
@@ -205,6 +237,7 @@ class ControlService : AccessibilityService() {
                     n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
                 }
             }
+            "send" -> main.postDelayed({ sendAction() }, 80) // let the app process the text just set
             "space" -> typeText(" ")
             "tab" -> focusedEditable()?.let { n ->
                 if (n.isMultiLine) typeText("\t")
@@ -224,6 +257,81 @@ class ControlService : AccessibilityService() {
                 )
             }
         }
+    }
+
+    /**
+     * "Send" for messaging and AI apps: trigger the app's send action on the focused text field.
+     * Multi-line fields (ChatGPT, WhatsApp, Messages) usually have a Send button next to the
+     * field, so try that first; single-line fields use the keyboard action (ACTION_IME_ENTER).
+     * Falls back to the other route when the first one is not available.
+     */
+    private fun sendAction() {
+        val n = focusedEditable() ?: return
+        if (n.isMultiLine && clickSendButton(n)) return
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val ok = try {
+                n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            } catch (_: Throwable) { false }
+            if (ok) return
+        }
+        clickSendButton(n)
+    }
+
+    private val sendLabel = Regex("\\b(send|enviar|senden|envoyer|invia|отправить)\\b")
+
+    /** Find a clickable "Send" control near the focused field and click it. */
+    private fun clickSendButton(field: AccessibilityNodeInfo): Boolean {
+        return try {
+            val root = rootInActiveWindow ?: return false
+            val (screenW, screenH) = displaySize(this)
+            val fr = Rect(); field.getBoundsInScreen(fr)
+            val fx = (fr.left + fr.right) / 2f
+            val fy = (fr.top + fr.bottom) / 2f
+            var best: AccessibilityNodeInfo? = null
+            var bestDist = Float.MAX_VALUE
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var seen = 0
+            while (queue.isNotEmpty() && seen < 1500) {
+                val node = queue.removeFirst()
+                seen++
+                val kids = try { node.childCount } catch (_: Throwable) { 0 }
+                for (i in 0 until kids) {
+                    val c = try { node.getChild(i) } catch (_: Throwable) { null }
+                    if (c != null) queue.add(c)
+                }
+                if (!node.isVisibleToUser || !node.isEnabled) continue
+                val label = ((node.contentDescription?.toString() ?: "") + " " + (node.text?.toString() ?: "")).lowercase()
+                if (label.isBlank() || !sendLabel.containsMatchIn(label) || label.contains("send to")) continue
+                val clickable = clickableAncestor(node) ?: continue
+                val r = Rect(); clickable.getBoundsInScreen(r)
+                if (r.width() <= 0 || r.height() <= 0) continue
+                val cx = (r.left + r.right) / 2f
+                val cy = (r.top + r.bottom) / 2f
+                val d = kotlin.math.hypot((cx - fx).toDouble(), (cy - fy).toDouble()).toFloat()
+                if (d < bestDist && d <= screenH * 0.75f) { bestDist = d; best = clickable }
+            }
+            val target = best ?: return false
+            if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            val r = Rect(); target.getBoundsInScreen(r)
+            val cx = ((r.left + r.right) / 2f).coerceIn(1f, screenW - 2f)
+            val cy = ((r.top + r.bottom) / 2f).coerceIn(1f, screenH - 2f)
+            stroke(line(cx, cy, cx, cy), 60)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun clickableAncestor(n: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var cur: AccessibilityNodeInfo? = n
+        var depth = 0
+        while (cur != null && depth <= 3) {
+            if (cur.isClickable) return cur
+            cur = try { cur.parent } catch (_: Throwable) { null }
+            depth++
+        }
+        return null
     }
 
     /** Selection of an editable node, clamped to its text; (len, len) when unknown. */
