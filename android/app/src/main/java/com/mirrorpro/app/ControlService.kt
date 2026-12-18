@@ -1,6 +1,7 @@
 package com.mirrorpro.app
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
@@ -16,11 +17,15 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Display
-import android.view.WindowInsets
-import android.view.WindowManager
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import org.json.JSONObject
+import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
  * "Mirror Pro control": performs taps, swipes, drags, global keys and text entry
@@ -28,10 +33,12 @@ import org.json.JSONObject
  */
 class ControlService : AccessibilityService() {
 
-    /** Real display rectangle and the safe area inside system bars and cutouts (px). */
+    /** Real display rectangle (kept for compatibility; always the full display). */
     data class DisplayGeometry(val w: Int, val h: Int, val safeLeft: Int, val safeTop: Int, val safeRight: Int, val safeBottom: Int)
 
     companion object {
+        private const val DRAG_WATCHDOG_MS = 3000L
+
         @Volatile var instance: ControlService? = null
             private set
 
@@ -50,35 +57,24 @@ class ControlService : AccessibilityService() {
             svc.main.post { svc.applyTrackpad(on) }
         }
 
-        /** Display size plus the safe rectangle (without status/navigation bars and cutouts). */
+        /** Full real display size (including navigation bar and cutout). */
         fun displayGeometry(ctx: Context): DisplayGeometry {
             val (w, h) = displaySize(ctx)
-            var l = 0
-            var t = 0
-            var r = w
-            var b = h
-            if (Build.VERSION.SDK_INT >= 30) {
-                try {
-                    val wm = ctx.getSystemService(WindowManager::class.java)
-                    val ins = wm.maximumWindowMetrics.windowInsets
-                        .getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                    val nl = ins.left.coerceAtLeast(0)
-                    val nt = ins.top.coerceAtLeast(0)
-                    val nr = ins.right.coerceAtLeast(0)
-                    val nb = ins.bottom.coerceAtLeast(0)
-                    if (w - nl - nr > w / 2 && h - nt - nb > h / 2) {
-                        l = nl; t = nt; r = w - nr; b = h - nb
-                    }
-                } catch (_: Throwable) {
-                }
-            }
-            return DisplayGeometry(w, h, l, t, r, b)
+            return DisplayGeometry(w, h, 0, 0, w, h)
         }
 
+        /** True when "Mirror Pro control" is on, also for the short component form some phones store. */
         fun isEnabled(ctx: Context): Boolean {
-            val want = ComponentName(ctx, ControlService::class.java).flattenToString()
+            val want = ComponentName(ctx, ControlService::class.java)
             val list = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
-            return list.split(':').any { it.equals(want, ignoreCase = true) }
+            return list.split(':').any { entry ->
+                val e = entry.trim()
+                if (e.isEmpty()) return@any false
+                if (e.equals(want.flattenToString(), true)) return@any true
+                if (e.equals(want.flattenToShortString(), true)) return@any true
+                val cn = ComponentName.unflattenFromString(e)
+                cn != null && cn.packageName.equals(want.packageName, true) && cn.className.equals(want.className, true)
+            }
         }
 
         /**
@@ -103,6 +99,7 @@ class ControlService : AccessibilityService() {
 
     // Trackpad mode overlay: cursor on the phone's own screen, whole screen is the touch surface.
     private var trackpadOverlay: TrackpadOverlay? = null
+    private var motionCaptureOn = false
 
     // Drag state (continued strokes).
     private var dragStroke: GestureDescription.StrokeDescription? = null
@@ -113,6 +110,17 @@ class ControlService : AccessibilityService() {
     private var dragPendingX = Float.NaN
     private var dragPendingY = Float.NaN
     private var dragPendingUp = false
+
+    private val dragWatchdog = object : Runnable {
+        override fun run() {
+            if (dragStroke != null && SystemClock.uptimeMillis() - dragLastTime > DRAG_WATCHDOG_MS) {
+                // The finger stayed "down" with no movement and no end: end it cleanly.
+                forceEndDrag()
+                return
+            }
+            if (dragStroke != null || dragBusy) main.postDelayed(this, 500L)
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -134,11 +142,14 @@ class ControlService : AccessibilityService() {
 
     private fun cleanupOverlay() {
         try { main.removeCallbacks(hideHoverRunnable) } catch (_: Throwable) {}
+        try { main.removeCallbacks(dragWatchdog) } catch (_: Throwable) {}
         try { hoverOverlay?.destroy() } catch (_: Throwable) {}
         hoverOverlay = null
         trackpadOn = false
         try { trackpadOverlay?.destroy() } catch (_: Throwable) {}
         trackpadOverlay = null
+        stopMotionCapture()
+        stopDragState()
         try { MirrorService.trackpad(false) } catch (_: Throwable) {}
     }
 
@@ -147,6 +158,54 @@ class ControlService : AccessibilityService() {
         main.post {
             main.removeCallbacks(hideHoverRunnable)
             hoverOverlay?.hide()
+        }
+    }
+
+    /** Cancel any stuck drag (called when the browser disconnects). Any thread. */
+    fun cancelDrag() {
+        main.post { forceEndDrag() }
+    }
+
+    /**
+     * Request touchscreen motion events on Android 14+ (API 34) so the trackpad cursor overlay
+     * can stay FLAG_NOT_TOUCHABLE the whole time. Returns false when unsupported, when touch
+     * exploration is on, or on any error: the caller then uses the touchable overlay fallback.
+     */
+    fun startMotionCapture(): Boolean {
+        if (Build.VERSION.SDK_INT < 34) return false
+        return try {
+            val am = getSystemService(AccessibilityManager::class.java)
+            if (am?.isTouchExplorationEnabled == true) return false
+            val info = serviceInfo ?: return false
+            if ((info.flags and AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE) != 0) return false
+            info.motionEventSources = InputDevice.SOURCE_TOUCHSCREEN
+            setServiceInfo(info)
+            motionCaptureOn = true
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** Stop capturing touchscreen motion events (normal touches go to the phone again). Main thread. */
+    fun stopMotionCapture() {
+        if (Build.VERSION.SDK_INT < 34) { motionCaptureOn = false; return }
+        if (!motionCaptureOn) return
+        motionCaptureOn = false
+        try {
+            val info = serviceInfo ?: return
+            info.motionEventSources = 0
+            setServiceInfo(info)
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onMotionEvent(event: MotionEvent) {
+        if (Build.VERSION.SDK_INT >= 34 && trackpadOn) {
+            try {
+                trackpadOverlay?.onMotionEvent(event)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -179,14 +238,24 @@ class ControlService : AccessibilityService() {
         } else {
             trackpadOn = false
             trackpadOverlay?.hide()
+            stopMotionCapture()
             try { MirrorService.trackpad(false) } catch (_: Throwable) {}
         }
         AppState.setStatus(AppState.status) // refresh the Trackpad mode button text in the app
     }
 
-    // ---- gestures at the Trackpad cursor (called by TrackpadOverlay on the main thread) ----
+    // ---- gestures at the Trackpad cursor / touch mode (called on the main thread) ----
 
-    fun tapAt(x: Float, y: Float) { stroke(line(x, y, x, y), 60) }
+    /**
+     * Tap at screen pixels (x, y). First hit-tests clickable nodes under the point across ALL
+     * interactive windows (application, system, IME, install dialog; skips our own overlay) and
+     * clicks the clickable node or its clickable parent with ACTION_CLICK. Raw touch still works
+     * in normal apps and system windows when no node is clicked.
+     */
+    fun tapAt(x: Float, y: Float) {
+        if (tryNodeClickAt(x, y)) return
+        stroke(line(x, y, x, y), 60)
+    }
 
     fun longPressAt(x: Float, y: Float) { stroke(line(x, y, x, y), 650) }
 
@@ -196,22 +265,37 @@ class ControlService : AccessibilityService() {
 
     fun dragUpAt(x: Float, y: Float) { dragMove(x, y, true) }
 
-    /** Two-finger scroll: dyPx > 0 means the fingers moved down, so the swipe goes down too. */
+    /** Two-finger scroll at the trackpad cursor: dyPx > 0 means the fingers moved down. */
     fun scrollAt(x: Float, y: Float, dyPx: Float) {
         val (_, h) = displaySize(this)
         val y2 = (y + dyPx).coerceIn(1f, h - 2f)
-        if (kotlin.math.abs(y2 - y) >= 4f) stroke(line(x, y, x, y2), 160)
+        if (abs(y2 - y) >= 4f) stroke(line(x, y, x, y2), 160)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
 
-    /** Entry point; may be called from any thread. */
+    /** Entry point for input messages; may be called from any thread. */
     fun handle(m: JSONObject) {
         main.post {
             try {
-                handleOnMain(m)
+                handleOnMain(m, null)
             } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** Verified Send routine from the page ({t:"send", id}); replies {t:"send", id, ok, how, err}. */
+    fun handleSend(m: JSONObject, reply: (JSONObject) -> Unit) {
+        main.post {
+            try {
+                SendJob(m, reply).start()
+            } catch (_: Throwable) {
+                try {
+                    reply(JSONObject().put("t", "send").put("id", m.optString("id"))
+                        .put("ok", false).put("how", "").put("err", "send_failed"))
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -223,26 +307,18 @@ class ControlService : AccessibilityService() {
         return Pair(x, y)
     }
 
-    private fun handleOnMain(m: JSONObject) {
+    private fun handleOnMain(m: JSONObject, reply: ((JSONObject) -> Unit)?) {
         when (m.optString("t")) {
-            "tap" -> { val (x, y) = px(m, "x", "y"); stroke(line(x, y, x, y), 60) }
-            "long" -> { val (x, y) = px(m, "x", "y"); stroke(line(x, y, x, y), 650) }
+            "tap" -> { val (x, y) = px(m, "x", "y"); tapAt(x, y) }
+            "long" -> { val (x, y) = px(m, "x", "y"); longPressAt(x, y) }
             "swipe" -> {
                 val (x1, y1) = px(m, "x1", "y1"); val (x2, y2) = px(m, "x2", "y2")
                 stroke(line(x1, y1, x2, y2), m.optLong("ms", 250).coerceIn(30, 5000))
             }
-            "scroll" -> {
-                val (x, y) = px(m, "x", "y")
-                val (_, h) = displaySize(this)
-                // dy > 0 means "scroll down" (content moves up), so the finger moves up.
-                val dist = (m.optDouble("dy", 0.0).coerceIn(-0.6, 0.6) * h).toFloat()
-                val y2 = (y - dist).coerceIn(1f, h - 2f)
-                if (kotlin.math.abs(y2 - y) >= 4f) stroke(line(x, y, x, y2), 280)
-            }
             "down" -> { val (x, y) = px(m, "x", "y"); dragDown(x, y) }
             "move" -> { val (x, y) = px(m, "x", "y"); dragMove(x, y, false) }
             "up" -> { val (x, y) = px(m, "x", "y"); dragMove(x, y, true) }
-            "key" -> key(m.optString("k"))
+            "key" -> key(m.optString("k"), reply)
             "text" -> typeText(m.optString("s"))
             "ime" -> typeText(m.optString("s"))
             "hover" -> {
@@ -260,12 +336,118 @@ class ControlService : AccessibilityService() {
         }
     }
 
+    // ---- node click fallback across all interactive windows ----
+
+    private val systemPackages = setOf(
+        "com.android.settings",
+        "com.android.systemui",
+        "com.android.packageinstaller",
+        "com.google.android.packageinstaller",
+        "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller",
+        "com.samsung.android.permissioncontroller",
+        "com.samsung.android.packageinstaller",
+        "com.android.packageinstaller.handheld",
+        "com.google.android.permissioncontroller.pixel",
+    )
+
+    private fun isSystemPackage(pkg: String): Boolean {
+        if (pkg.isEmpty()) return false
+        if (pkg in systemPackages) return true
+        return pkg == "android" || pkg.contains("installer") || pkg.contains("permissioncontroller") || pkg.contains("settings")
+    }
+
+    private fun windowPackage(win: AccessibilityWindowInfo): String {
+        return try {
+            win.root?.packageName?.toString() ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    /**
+     * True when a clickable node (or its clickable parent) under (x, y) in ANY interactive window
+     * was clicked. System / installer / IME windows are tried first, then application windows.
+     * Our own overlay windows are skipped. Nodes are refreshed before the click.
+     */
+    private fun tryNodeClickAt(x: Float, y: Float): Boolean {
+        val wins = try { windows } catch (_: Throwable) { null } ?: return false
+        val ordered = wins.sortedByDescending { w ->
+            when {
+                w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD -> 3
+                w.type == AccessibilityWindowInfo.TYPE_SYSTEM -> 2
+                isSystemPackage(windowPackage(w)) -> 2
+                else -> 0
+            }
+        }
+        for (win in ordered) {
+            if (win.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+            val pkg = windowPackage(win)
+            if (pkg == packageName) continue // never hit-test our own windows
+            val root = try { win.root } catch (_: Throwable) { null } ?: continue
+            val target = findClickableAt(root, x, y) ?: continue
+            try {
+                target.refresh()
+                if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            } catch (_: Throwable) {
+            }
+        }
+        return false
+    }
+
+    /** Find the innermost enabled, visible, clickable node (or close clickable parent) under the point. */
+    private fun findClickableAt(root: AccessibilityNodeInfo, x: Float, y: Float): AccessibilityNodeInfo? {
+        var best: AccessibilityNodeInfo? = null
+        var bestArea = Long.MAX_VALUE
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var seen = 0
+        val r = Rect()
+        while (queue.isNotEmpty() && seen < 2400) {
+            val n = queue.removeFirst()
+            seen++
+            val kids = try { n.childCount } catch (_: Throwable) { 0 }
+            for (i in 0 until kids) {
+                val c = try { n.getChild(i) } catch (_: Throwable) { null }
+                if (c != null) queue.add(c)
+            }
+            val visible = try { n.isVisibleToUser } catch (_: Throwable) { false }
+            if (!visible) continue
+            try { n.getBoundsInScreen(r) } catch (_: Throwable) { continue }
+            if (r.width() <= 0 || r.height() <= 0) continue
+            if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue
+            // Walk from this node up to a clickable enabled parent (max 5 levels).
+            var cur: AccessibilityNodeInfo? = n
+            var depth = 0
+            while (cur != null && depth <= 5) {
+                val clickable = try { cur.isClickable } catch (_: Throwable) { false }
+                val enabled = try { cur.isEnabled } catch (_: Throwable) { false }
+                if (clickable && enabled) {
+                    val cr = Rect()
+                    try { cur.getBoundsInScreen(cr) } catch (_: Throwable) { break }
+                    if (cr.width() > 0 && cr.height() > 0 && x >= cr.left && x <= cr.right && y >= cr.top && y <= cr.bottom) {
+                        val area = cr.width().toLong() * cr.height().toLong()
+                        if (area < bestArea) {
+                            bestArea = area
+                            best = cur
+                        }
+                    }
+                    break
+                }
+                val par = try { cur.parent } catch (_: Throwable) { null }
+                cur = par
+                depth++
+            }
+        }
+        return best
+    }
+
     private fun line(x1: Float, y1: Float, x2: Float, y2: Float) = Path().apply {
         moveTo(x1, y1); if (x1 != x2 || y1 != y2) lineTo(x2, y2)
     }
 
     private fun stroke(p: Path, ms: Long) {
-        dragStroke = null; dragBusy = false // a normal gesture cancels any drag
+        stopDragState() // a normal gesture cancels any drag
         val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, ms)).build()
         dispatchGesture(g, null, null)
     }
@@ -273,11 +455,13 @@ class ControlService : AccessibilityService() {
     // ---- drag with continued strokes (API 26+) ----
 
     private fun dragDown(x: Float, y: Float) {
-        dragPendingX = Float.NaN; dragPendingUp = false
+        main.removeCallbacks(dragWatchdog)
+        dragPendingX = Float.NaN; dragPendingY = Float.NaN; dragPendingUp = false
         dragLastX = x; dragLastY = y; dragLastTime = SystemClock.uptimeMillis()
         val s = GestureDescription.StrokeDescription(line(x, y, x, y), 0, 1, true)
         dragStroke = s
         sendDrag(s)
+        main.postDelayed(dragWatchdog, 500L)
     }
 
     private fun dragMove(x: Float, y: Float, up: Boolean) {
@@ -287,6 +471,7 @@ class ControlService : AccessibilityService() {
         }
         dragPendingX = x; dragPendingY = y
         if (up) dragPendingUp = true
+        dragLastTime = SystemClock.uptimeMillis()
         if (!dragBusy) flushDrag()
     }
 
@@ -307,6 +492,7 @@ class ControlService : AccessibilityService() {
         dragLastX = x; dragLastY = y; dragLastTime = now
         dragStroke = if (up) null else s
         sendDrag(s)
+        if (dragStroke == null) main.removeCallbacks(dragWatchdog)
     }
 
     private fun sendDrag(s: GestureDescription.StrokeDescription) {
@@ -316,19 +502,48 @@ class ControlService : AccessibilityService() {
             override fun onCompleted(d: GestureDescription?) {
                 dragBusy = false
                 flushDrag()
+                if (dragStroke == null) main.removeCallbacks(dragWatchdog)
             }
 
             override fun onCancelled(d: GestureDescription?) {
                 dragBusy = false
                 dragStroke = null
+                main.removeCallbacks(dragWatchdog)
             }
         }, main)
-        if (!ok) { dragBusy = false; dragStroke = null }
+        if (!ok) { dragBusy = false; dragStroke = null; main.removeCallbacks(dragWatchdog) }
+    }
+
+    private fun stopDragState() {
+        main.removeCallbacks(dragWatchdog)
+        dragStroke = null
+        dragBusy = false
+        dragPendingX = Float.NaN
+        dragPendingY = Float.NaN
+        dragPendingUp = false
+    }
+
+    /** End a stuck drag and cancel its touch stream with a tiny tap gesture. Main thread. */
+    private fun forceEndDrag() {
+        val had = dragStroke != null || dragBusy
+        val x = dragLastX
+        val y = dragLastY
+        stopDragState()
+        if (had) {
+            try {
+                val (w, h) = displaySize(this)
+                val cx = x.coerceIn(1f, (w - 2).toFloat())
+                val cy = y.coerceIn(1f, (h - 2).toFloat())
+                val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(line(cx, cy, cx, cy), 0, 60)).build()
+                dispatchGesture(g, null, null)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     // ---- keys and text ----
 
-    private fun key(k: String) {
+    private fun key(k: String, reply: ((JSONObject) -> Unit)? = null) {
         when (k) {
             "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
             "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
@@ -338,14 +553,20 @@ class ControlService : AccessibilityService() {
             "lock" -> performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
             "power_dialog" -> performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
             "screenshot" -> performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
-            "enter" -> focusedEditable()?.let { n ->
-                // Multi-line fields get a newline; single-line ones get the keyboard's action (search, send, go).
-                if (n.isMultiLine) typeText("\n")
-                else if (android.os.Build.VERSION.SDK_INT >= 30) {
-                    n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            "enter" -> {
+                val n = focusedEditable()
+                if (n != null) {
+                    // Multi-line fields get a newline; single-line ones get the keyboard's action (search, send, go).
+                    if (n.isMultiLine) typeText("\n")
+                    else if (Build.VERSION.SDK_INT >= 30) {
+                        n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    } else {
+                        // API 29 has no ACTION_IME_ENTER: run the verified Send routine instead.
+                        SendJob(JSONObject(), {}).start()
+                    }
                 }
             }
-            "send" -> main.postDelayed({ sendAction() }, 80) // let the app process the text just set
+            "send" -> SendJob(JSONObject(), reply ?: {}).start()
             "space" -> typeText(" ")
             "tab" -> focusedEditable()?.let { n ->
                 if (n.isMultiLine) typeText("\t")
@@ -368,78 +589,301 @@ class ControlService : AccessibilityService() {
     }
 
     /**
-     * "Send" for messaging and AI apps: trigger the app's send action on the focused text field.
-     * Multi-line fields (ChatGPT, WhatsApp, Messages) usually have a Send button next to the
-     * field, so try that first; single-line fields use the keyboard action (ACTION_IME_ENTER).
-     * Falls back to the other route when the first one is not available.
+     * Verified Send routine for messaging and AI apps (ChatGPT, Freebuff, WhatsApp, Messages...).
+     * Tries routes in the order from [SendPlanner.routeOrder] and verifies after each action that
+     * the field really cleared or changed; a true return from ACTION_IME_ENTER is not trusted.
+     * Background taps go straight to the button and never move the touch-mode hover cursor.
      */
-    private fun sendAction() {
-        val n = focusedEditable() ?: return
-        if (n.isMultiLine && clickSendButton(n)) return
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-            val ok = try {
-                n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-            } catch (_: Throwable) { false }
-            if (ok) return
-        }
-        clickSendButton(n)
-    }
+    private inner class SendJob(private val m: JSONObject, private val reply: (JSONObject) -> Unit) {
+        private val id = m.optString("id")
+        private val routes = ArrayList<SendPlanner.Route>(3)
+        private var before: String? = null
+        private var fieldTries = 0
+        private var buttonTries = 0
+        private var finished = false
+        private var lastErr = "no_button"
 
-    private val sendLabel = Regex("\\b(send|enviar|senden|envoyer|invia|отправить)\\b")
-
-    /** Find a clickable "Send" control near the focused field and click it. */
-    private fun clickSendButton(field: AccessibilityNodeInfo): Boolean {
-        return try {
-            val root = rootInActiveWindow ?: return false
-            val (screenW, screenH) = displaySize(this)
-            val fr = Rect(); field.getBoundsInScreen(fr)
-            val fx = (fr.left + fr.right) / 2f
-            val fy = (fr.top + fr.bottom) / 2f
-            var best: AccessibilityNodeInfo? = null
-            var bestDist = Float.MAX_VALUE
-            val queue = ArrayDeque<AccessibilityNodeInfo>()
-            queue.add(root)
-            var seen = 0
-            while (queue.isNotEmpty() && seen < 1500) {
-                val node = queue.removeFirst()
-                seen++
-                val kids = try { node.childCount } catch (_: Throwable) { 0 }
-                for (i in 0 until kids) {
-                    val c = try { node.getChild(i) } catch (_: Throwable) { null }
-                    if (c != null) queue.add(c)
-                }
-                if (!node.isVisibleToUser || !node.isEnabled) continue
-                val label = ((node.contentDescription?.toString() ?: "") + " " + (node.text?.toString() ?: "")).lowercase()
-                if (label.isBlank() || !sendLabel.containsMatchIn(label) || label.contains("send to")) continue
-                val clickable = clickableAncestor(node) ?: continue
-                val r = Rect(); clickable.getBoundsInScreen(r)
-                if (r.width() <= 0 || r.height() <= 0) continue
-                val cx = (r.left + r.right) / 2f
-                val cy = (r.top + r.bottom) / 2f
-                val d = kotlin.math.hypot((cx - fx).toDouble(), (cy - fy).toDouble()).toFloat()
-                if (d < bestDist && d <= screenH * 0.75f) { bestDist = d; best = clickable }
+        fun start() {
+            val text = m.optString("s")
+            if (text.isNotEmpty()) {
+                typeText(text)
+                main.postDelayed({ begin() }, 180L)
+            } else {
+                begin()
             }
-            val target = best ?: return false
-            if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-            val r = Rect(); target.getBoundsInScreen(r)
-            val cx = ((r.left + r.right) / 2f).coerceIn(1f, screenW - 2f)
-            val cy = ((r.top + r.bottom) / 2f).coerceIn(1f, screenH - 2f)
-            stroke(line(cx, cy, cx, cy), 60)
-            true
-        } catch (_: Throwable) {
-            false
+        }
+
+        private fun begin() {
+            val f = focusedEditable()
+            if (f == null) {
+                if (++fieldTries < 3) {
+                    main.postDelayed({ begin() }, 100L)
+                } else {
+                    finish(false, "", "no_field")
+                }
+                return
+            }
+            try { f.refresh() } catch (_: Throwable) {}
+            before = currentText(f)
+            val imeOk = Build.VERSION.SDK_INT >= 30 && try {
+                f.actionList.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id }
+            } catch (_: Throwable) {
+                false
+            }
+            routes.addAll(SendPlanner.routeOrder(f.isMultiLine, imeOk))
+            nextRoute()
+        }
+
+        private fun nextRoute() {
+            if (finished) return
+            if (routes.isEmpty()) {
+                finish(false, "", lastErr)
+                return
+            }
+            when (routes.removeAt(0)) {
+                SendPlanner.Route.IME_ACTION -> tryImeAction()
+                SendPlanner.Route.SEND_BUTTON -> tryButton()
+                SendPlanner.Route.IME_KEY -> tryImeKey()
+            }
+        }
+
+        private fun finish(ok: Boolean, how: String, err: String) {
+            if (finished) return
+            finished = true
+            try {
+                reply(JSONObject().put("t", "send").put("id", id).put("ok", ok).put("how", how).put("err", err))
+            } catch (_: Throwable) {
+            }
+        }
+
+        /** Wait, then check that the focused editable cleared, changed or disappeared. */
+        private fun verifyAfter(delayMs: Long, how: String, onFail: () -> Unit) {
+            main.postDelayed({
+                if (finished) return@postDelayed
+                val f = focusedEditable()
+                val gone = f == null
+                val after = if (f != null) {
+                    try { f.refresh() } catch (_: Throwable) {}
+                    currentText(f)
+                } else null
+                if (SendPlanner.verified(before, after, gone)) finish(true, how, "") else onFail()
+            }, delayMs)
+        }
+
+        private fun tryImeAction() {
+            if (finished) return
+            val f = focusedEditable()
+            if (f == null) { lastErr = "no_field"; nextRoute(); return }
+            val ok = try {
+                f.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            } catch (_: Throwable) {
+                false
+            }
+            if (!ok) {
+                lastErr = "ime_no_effect"
+                nextRoute(); return
+            }
+            // Compose often returns true and does nothing: verify, then try the next route.
+            verifyAfter(280L, "ime") {
+                lastErr = "ime_no_effect"
+                nextRoute()
+            }
+        }
+
+        private fun tryButton() {
+            if (finished) return
+            val f = focusedEditable()
+            if (f == null) { lastErr = "no_field"; nextRoute(); return }
+            try { f.refresh() } catch (_: Throwable) {}
+            val fr = Rect()
+            try { f.getBoundsInScreen(fr) } catch (_: Throwable) { lastErr = "no_button"; nextRoute(); return }
+            val root = try { rootInActiveWindow } catch (_: Throwable) { null }
+            if (root == null) {
+                retryButton(); return
+            }
+            val (sw, sh) = displaySize(this@ControlService)
+            val fld = SendPlanner.Field(fr.left, fr.top, fr.right, fr.bottom, f.isMultiLine)
+            val targets = ArrayList<AccessibilityNodeInfo>()
+            val cands = collectSendCandidates(root, f, targets)
+            val best = SendPlanner.pickBest(fld, sw, sh, cands)
+            if (best == null) {
+                retryButton(); return
+            }
+            buttonTries = 0
+            val target = targets.getOrNull(best.candidate.index)
+            if (target == null) {
+                retryButton(); return
+            }
+            val ok = try {
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } catch (_: Throwable) {
+                false
+            }
+            if (ok) {
+                // ACTION_CLICK returned true: never raw-tap after it (that could send twice).
+                verifyAfter(250L, "button") {
+                    lastErr = "click_failed"
+                    nextRoute()
+                }
+            } else {
+                val r = Rect()
+                try { target.getBoundsInScreen(r) } catch (_: Throwable) {}
+                val cx = ((r.left + r.right) / 2f).coerceIn(1f, (sw - 2).toFloat())
+                val cy = ((r.top + r.bottom) / 2f).coerceIn(1f, (sh - 2).toFloat())
+                stroke(line(cx, cy, cx, cy), 60L)
+                verifyAfter(300L, "tap") {
+                    lastErr = "tap_no_effect"
+                    nextRoute()
+                }
+            }
+        }
+
+        private fun retryButton() {
+            if (++buttonTries < 3) {
+                main.postDelayed({ tryButton() }, 120L)
+            } else {
+                lastErr = "no_button"
+                nextRoute()
+            }
+        }
+
+        private fun tryImeKey() {
+            if (finished) return
+            val imeWin = try {
+                windows?.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+            } catch (_: Throwable) {
+                null
+            }
+            if (imeWin == null) {
+                lastErr = "ime_no_effect"
+                finish(false, "", lastErr)
+                return
+            }
+            val (sw, sh) = displaySize(this@ControlService)
+            val wr = Rect()
+            try { imeWin.getBoundsInScreen(wr) } catch (_: Throwable) {}
+            val keyNode = try { imeWin.root?.let { findImeKey(it) } } catch (_: Throwable) { null }
+            val cx: Float
+            val cy: Float
+            if (keyNode != null) {
+                val r = Rect()
+                try { keyNode.getBoundsInScreen(r) } catch (_: Throwable) {}
+                cx = ((r.left + r.right) / 2f).coerceIn(1f, (sw - 2).toFloat())
+                cy = ((r.top + r.bottom) / 2f).coerceIn(1f, (sh - 2).toFloat())
+            } else {
+                // Fallback: bottom-right of the keyboard window, where Enter/Send usually sits.
+                cx = (wr.right - wr.width() * 0.12f).coerceIn(1f, (sw - 2).toFloat())
+                cy = (wr.bottom - wr.height() * 0.12f).coerceIn(1f, (sh - 2).toFloat())
+            }
+            stroke(line(cx, cy, cx, cy), 60L)
+            verifyAfter(300L, "ime_key") {
+                lastErr = "ime_no_effect"
+                finish(false, "", lastErr)
+            }
         }
     }
 
-    private fun clickableAncestor(n: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-        var cur: AccessibilityNodeInfo? = n
-        var depth = 0
-        while (cur != null && depth <= 3) {
-            if (cur.isClickable) return cur
-            cur = try { cur.parent } catch (_: Throwable) { null }
-            depth++
+    /**
+     * Collect visible nodes with a Send-like label around the focused field. Skips editable
+     * nodes, the field itself and its ancestors/descendants, and clickable parents that are
+     * editable or related to the field.
+     */
+    private fun collectSendCandidates(
+        root: AccessibilityNodeInfo,
+        field: AccessibilityNodeInfo,
+        targets: MutableList<AccessibilityNodeInfo>,
+    ): List<SendPlanner.Candidate> {
+        val out = ArrayList<SendPlanner.Candidate>()
+        val fieldAnc = ArrayList<AccessibilityNodeInfo>()
+        var a: AccessibilityNodeInfo? = field
+        var ad = 0
+        while (ad <= 8) {
+            val cur = a ?: break
+            fieldAnc.add(cur)
+            a = try { cur.parent } catch (_: Throwable) { null }
+            ad++
         }
-        return null
+        fun related(n: AccessibilityNodeInfo): Boolean {
+            if (fieldAnc.any { it == n }) return true
+            var c: AccessibilityNodeInfo? = n
+            var depth = 0
+            while (depth <= 8) {
+                val cur = c ?: break
+                if (cur == field) return true
+                c = try { cur.parent } catch (_: Throwable) { null }
+                depth++
+            }
+            return false
+        }
+        fun clickableTarget(n: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            var c: AccessibilityNodeInfo? = n
+            var depth = 0
+            while (depth <= 5) {
+                val cur = c ?: break
+                if (try { cur.isClickable } catch (_: Throwable) { false }) return cur
+                c = try { cur.parent } catch (_: Throwable) { null }
+                depth++
+            }
+            return null
+        }
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var seen = 0
+        while (queue.isNotEmpty() && seen < 1800) {
+            val node = queue.removeFirst()
+            seen++
+            val kids = try { node.childCount } catch (_: Throwable) { 0 }
+            for (i in 0 until kids) {
+                val c = try { node.getChild(i) } catch (_: Throwable) { null }
+                if (c != null) queue.add(c)
+            }
+            val visible = try { node.isVisibleToUser } catch (_: Throwable) { false }
+            val enabled = try { node.isEnabled } catch (_: Throwable) { false }
+            val editable = try { node.isEditable } catch (_: Throwable) { false }
+            if (!visible || !enabled || editable) continue
+            if (related(node)) continue
+            val desc = try { node.contentDescription?.toString() ?: "" } catch (_: Throwable) { "" }
+            val text = try { node.text?.toString() ?: "" } catch (_: Throwable) { "" }
+            if (!SendPlanner.matchesLabel(desc, text, editable)) continue
+            val target = clickableTarget(node) ?: continue
+            val tEditable = try { target.isEditable } catch (_: Throwable) { false }
+            val tEnabled = try { target.isEnabled } catch (_: Throwable) { false }
+            if (tEditable || !tEnabled || related(target)) continue
+            val r = Rect()
+            try { target.getBoundsInScreen(r) } catch (_: Throwable) { continue }
+            if (r.width() <= 0 || r.height() <= 0) continue
+            val idx = out.size
+            out.add(SendPlanner.Candidate(idx, desc, text, r.left, r.top, r.right, r.bottom, true, enabled, visible, editable, false, tEditable))
+            targets.add(target)
+        }
+        return out
+    }
+
+    private fun findImeKey(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val keys = listOf("enter", "send", "done", "go", "search", "action", "return", "submit")
+        var best: AccessibilityNodeInfo? = null
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var seen = 0
+        while (queue.isNotEmpty() && seen < 1200) {
+            val n = queue.removeFirst()
+            seen++
+            val kids = try { n.childCount } catch (_: Throwable) { 0 }
+            for (i in 0 until kids) {
+                val c = try { n.getChild(i) } catch (_: Throwable) { null }
+                if (c != null) queue.add(c)
+            }
+            val vis = try { n.isVisibleToUser } catch (_: Throwable) { false }
+            if (!vis) continue
+            val label = ((try { n.contentDescription?.toString() ?: "" } catch (_: Throwable) { "" }) + " " +
+                (try { n.viewIdResourceName ?: "" } catch (_: Throwable) { "" })).lowercase()
+            if (keys.none { label.contains(it) }) continue
+            val r = Rect()
+            try { n.getBoundsInScreen(r) } catch (_: Throwable) { continue }
+            if (r.width() <= 0 || r.height() <= 0) continue
+            best = n
+        }
+        return best
     }
 
     /** Selection of an editable node, clamped to its text; (len, len) when unknown. */

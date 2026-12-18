@@ -84,8 +84,11 @@ class BleServer(
     private var infoValue = ByteArray(0)
     private val prepared = HashMap<String, ByteArrayOutputStream>()
 
+    private data class Msg(val b: ByteArray, val info: Boolean, val droppable: Boolean)
+
     // Sending.
-    private val msgQueue = ArrayDeque<ByteArray>()     // INFO notifications, sent before frame chunks
+    private val msgQueue = ArrayDeque<Msg>()          // INFO notifications, sent before frame chunks
+    private val inFlightIsMsg = ArrayDeque<Boolean>()  // per in-flight notification: true = INFO/JSON
     private var chunks: ArrayDeque<ByteArray>? = null  // remaining chunks of the frame in flight
     private var inFlightCount = 0
     private var inFlightAt = 0L
@@ -301,6 +304,8 @@ class BleServer(
                             server?.setPreferredPhy(dev, BluetoothDevice.PHY_LE_2M_MASK, BluetoothDevice.PHY_LE_2M_MASK, BluetoothDevice.PHY_OPTION_NO_PREFERRED)
                         } catch (_: Throwable) {}
                     }
+                    // Send fresh info with the negotiated MTU so the browser sizes file chunks correctly.
+                    events.onBleSubscribed()
                 }
             }
         }
@@ -387,9 +392,12 @@ class BleServer(
         override fun onNotificationSent(dev: BluetoothDevice, status: Int) {
             handler.post {
                 if (inFlightCount > 0) inFlightCount--
+                val wasMsg = if (inFlightIsMsg.isNotEmpty()) inFlightIsMsg.removeFirst() else false
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     // Drop the rest of this frame; the browser discards incomplete frames.
                     chunks = null
+                    // A lost INFO/reply notification is not silently forgotten: ask for fresh info.
+                    if (wasMsg && infoSubscribed && !closed) events.onBleSubscribed()
                 }
                 pump()
             }
@@ -398,17 +406,29 @@ class BleServer(
 
     // ---------------- sending ----------------
 
-    /** Phone -> browser JSON (info, pong, error). Any thread. */
-    fun sendJson(json: String, isInfo: Boolean) {
+    /**
+     * Phone -> browser JSON (info, pong, error, send replies, tp events). Any thread.
+     * [droppable] marks small cursor-like events that may be dropped when the link is behind.
+     * Replies and info are kept (not dropped) when the queue is full; a droppable message is
+     * evicted first if needed.
+     */
+    fun sendJson(json: String, isInfo: Boolean, droppable: Boolean = false) {
         val b = json.toByteArray(Charsets.UTF_8)
         handler.post {
             if (isInfo) infoValue = b
             if (!infoSubscribed || device == null) return@post
             if (b.size > payloadMax()) return@post // too big for one notification; the browser can read INFO instead
-            if (isInfo) msgQueue.removeAll { true } // only the newest info matters
-            // Cursor moves and other small events must not pile up behind a slow link.
-            if (!isInfo && msgQueue.size >= 16) return@post
-            msgQueue.add(b)
+            if (isInfo) msgQueue.removeAll { it.info } // only the newest info matters
+            if (!isInfo && droppable && msgQueue.size >= 16) return@post
+            if (!droppable && msgQueue.size >= 64) {
+                var removed = false
+                val it = msgQueue.iterator()
+                while (it.hasNext()) {
+                    if (it.next().droppable) { it.remove(); removed = true; break }
+                }
+                if (!removed) return@post
+            }
+            msgQueue.add(Msg(b, isInfo, droppable))
             pump()
         }
     }
@@ -425,7 +445,8 @@ class BleServer(
     private fun payloadMax() = minOf(mtu - 3, MAX_ATTR)
 
     private fun resetSend() {
-        msgQueue.clear(); chunks = null; inFlightCount = 0; pendingJpeg = null; requested = false
+        msgQueue.clear(); inFlightIsMsg.clear(); chunks = null; inFlightCount = 0
+        pendingJpeg = null; lastJpeg = null; lastFrameAt = 0L; requested = false
         prepared.clear()
     }
 
@@ -443,7 +464,10 @@ class BleServer(
         while (inFlightCount < maxOut) {
             val msg = msgQueue.pollFirst()
             if (msg != null) {
-                if (!notify(s, dev, infoChar, msg)) break
+                if (!notify(s, dev, infoChar, msg.b, true)) {
+                    msgQueue.addFirst(msg) // keep it: replies and info must not be lost
+                    break
+                }
                 continue
             }
 
@@ -465,7 +489,7 @@ class BleServer(
                 requestFrame()
             }
             val next = q.pollFirst() ?: break
-            if (!notify(s, dev, frameChar, next)) break
+            if (!notify(s, dev, frameChar, next, false)) break
         }
     }
 
@@ -516,7 +540,7 @@ class BleServer(
     }
 
     @Suppress("DEPRECATION")
-    private fun notify(s: BluetoothGattServer, dev: BluetoothDevice, c: BluetoothGattCharacteristic, value: ByteArray): Boolean {
+    private fun notify(s: BluetoothGattServer, dev: BluetoothDevice, c: BluetoothGattCharacteristic, value: ByteArray, isMsg: Boolean): Boolean {
         val ok = try {
             if (Build.VERSION.SDK_INT >= 33) {
                 s.notifyCharacteristicChanged(dev, c, false, value) == android.bluetooth.BluetoothStatusCodes.SUCCESS
@@ -527,6 +551,7 @@ class BleServer(
         } catch (_: Throwable) { false }
         if (ok) {
             inFlightCount++
+            inFlightIsMsg.addLast(isMsg)
             inFlightAt = SystemClock.uptimeMillis()
         } else {
             // The stack is busy (or the link dropped). Retry this frame later from the newest image.
@@ -542,7 +567,7 @@ class BleServer(
         override fun run() {
             if (closed) return
             val now = SystemClock.uptimeMillis()
-            if (inFlightCount > 0 && now - inFlightAt > SENT_TIMEOUT_MS) { inFlightCount = 0; chunks = null }
+            if (inFlightCount > 0 && now - inFlightAt > SENT_TIMEOUT_MS) { inFlightCount = 0; inFlightIsMsg.clear(); chunks = null }
             val refresh = if (overdrive) 1200L else REFRESH_MS
             if (device != null && frameSubscribed && inFlightCount == 0 && (chunks == null) && pendingJpeg == null &&
                 now - lastFrameAt > refresh

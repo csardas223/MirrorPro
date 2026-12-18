@@ -1,6 +1,9 @@
 package com.mirrorpro.app
 
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -27,8 +30,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  * a PackageInstaller session and commits it. The APK is signed with the same committed keystore
  * as every build, so Android replaces the old app in place.
  *
- * Nothing is reported as "up to date" unless a valid version.json was read and its versionCode
- * is not newer than ours.
+ * The install can never hang silently:
+ *  - PENDING_USER_ACTION posts a high-priority notification with the confirmation PendingIntent
+ *    (background activity starts are blocked on Android 10+; the notification brings the
+ *    confirmation to the front), and also opens it directly when the app is in the foreground.
+ *  - The real session/version state is polled while waiting/installing.
+ *  - Every phase has a timeout; on timeout or failure the state becomes ERROR with a clear
+ *    message and the Update button becomes a Retry button.
  */
 class Updater(private val activity: Activity, private val listener: Listener) {
 
@@ -49,9 +57,17 @@ class Updater(private val activity: Activity, private val listener: Listener) {
         const val ERROR = 6
         const val INSTALLED = 7
 
-        const val BASE_URL = "https://csardas223.github.io/MirrorPro/"
+        const val BASE_URL = "https://mirrorpro-gate.mirrorpro-nathan.workers.dev/"
         private const val ACTION_INSTALL_STATUS = "com.mirrorpro.app.INSTALL_STATUS"
         private const val MAX_APK_BYTES = 200L * 1024 * 1024
+        private const val CHANNEL_INSTALL_CONFIRM = "install_confirm"
+        private const val NOTIF_INSTALL_CONFIRM = 3
+        private const val CONFIRM_TIMEOUT_MS = 120_000L
+        private const val INSTALL_TIMEOUT_MS = 120_000L
+        private const val POLL_MS = 750L
+        private const val PHASE_NONE = 0
+        private const val PHASE_WAIT_CONFIRM = 1
+        private const val PHASE_COMMIT = 2
     }
 
     val currentName: String
@@ -68,6 +84,13 @@ class Updater(private val activity: Activity, private val listener: Listener) {
     private var downloading = false
     private var needPermission = false
     private var receiverRegistered = false
+    /** True while MirrorPro's screen is resumed: the install confirmation can be opened directly. */
+    private var foreground = false
+
+    // Install tracking.
+    private var sessionId = -1
+    private var phase = PHASE_NONE
+    private var deadlineAt = 0L
 
     init {
         var name = "?"
@@ -131,6 +154,7 @@ class Updater(private val activity: Activity, private val listener: Listener) {
             return
         }
         if (downloading) return
+        if (busy.get()) return
         if (!canInstall()) {
             needPermission = true
             post {
@@ -151,6 +175,7 @@ class Updater(private val activity: Activity, private val listener: Listener) {
 
     /** Call from Activity.onResume: continue the update after the user allowed installs. */
     fun onResume() {
+        foreground = true
         if (needPermission && canInstall()) {
             needPermission = false
             val r = remote ?: return
@@ -158,8 +183,15 @@ class Updater(private val activity: Activity, private val listener: Listener) {
         }
     }
 
+    /** Call from Activity.onPause: the install confirmation must then go through a notification. */
+    fun onActivityPause() {
+        foreground = false
+    }
+
     fun destroy() {
         receiving.set(false)
+        stopTracking()
+        cancelInstallConfirm()
         try { if (receiverRegistered) activity.unregisterReceiver(receiver) } catch (_: Throwable) {}
         receiverRegistered = false
         executor.shutdownNow()
@@ -176,6 +208,7 @@ class Updater(private val activity: Activity, private val listener: Listener) {
     private fun downloadAndInstall(r: Remote) {
         if (!busy.compareAndSet(false, true)) return
         downloading = true
+        phase = PHASE_NONE
         post { listener.onState(DOWNLOADING, "Starting download of version " + r.versionName + " (about 15 MB)...", r.versionName, r.versionCode) }
         val dName = r.versionName
         val dCode = r.versionCode
@@ -239,9 +272,7 @@ class Updater(private val activity: Activity, private val listener: Listener) {
                 installFile(tmp, len, r)
             } catch (e: Throwable) {
                 try { tmp.delete() } catch (_: Throwable) {}
-                downloading = false
-                busy.set(false)
-                post { listener.onState(ERROR, "Update failed: " + (e.message ?: "error") + ". Try again.", dName, dCode) }
+                failUpdate("Update failed: " + (e.message ?: "error") + ". Tap Retry.", dName, dCode)
             }
         }
     }
@@ -249,12 +280,13 @@ class Updater(private val activity: Activity, private val listener: Listener) {
     /** Hand the downloaded APK to PackageInstaller and commit the install. */
     private fun installFile(file: File, len: Long, r: Remote) {
         val pi = activity.packageManager.packageInstaller
-        var sessionId = -1
+        var id = -1
         var session: PackageInstaller.Session? = null
         try {
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply { setSize(len) }
-            sessionId = pi.createSession(params)
-            session = pi.openSession(sessionId)
+            id = pi.createSession(params)
+            sessionId = id
+            session = pi.openSession(id)
             val out = session.openWrite("MirrorPro.apk", 0L, len)
             try {
                 file.inputStream().use { input ->
@@ -272,17 +304,182 @@ class Updater(private val activity: Activity, private val listener: Listener) {
             val status = Intent(ACTION_INSTALL_STATUS).setPackage(activity.packageName)
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
             val pending = PendingIntent.getBroadcast(activity, 1, status, flags)
-            post { listener.onState(READY_TO_INSTALL, "Download complete. Installing version " + r.versionName + "...", r.versionName, r.versionCode) }
+            phase = PHASE_COMMIT
+            downloading = false
+            deadlineAt = SystemClock.uptimeMillis() + INSTALL_TIMEOUT_MS
+            post { listener.onState(READY_TO_INSTALL, "Installing version " + r.versionName + "...", r.versionName, r.versionCode) }
+            startTracking()
             session.commit(pending.intentSender)
         } catch (e: Throwable) {
             try { session?.abandon() } catch (_: Throwable) {}
-            if (sessionId >= 0) try { pi.abandonSession(sessionId) } catch (_: Throwable) {}
-            downloading = false
-            busy.set(false)
-            post { listener.onState(ERROR, "Install could not start: " + (e.message ?: "error") + ". Try again.", r.versionName, r.versionCode) }
+            if (id >= 0) try { pi.abandonSession(id) } catch (_: Throwable) {}
+            failUpdate("Install could not start: " + (e.message ?: "error") + ". Tap Retry.", r.versionName, r.versionCode)
         } finally {
             try { session?.close() } catch (_: Throwable) {}
             try { file.delete() } catch (_: Throwable) {}
+        }
+    }
+
+    // ---------------- install tracking, status polling, timeouts ----------------
+
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (phase == PHASE_NONE) return
+            val r = remote
+            if (SystemClock.uptimeMillis() < deadlineAt) {
+                main.postDelayed(this, 500L)
+                return
+            }
+            // Timeout: never hang at "Installing..." or "Waiting for Install confirmation".
+            if (isNewVersionInstalled()) {
+                finishInstalled(r)
+                return
+            }
+            val wasConfirm = phase == PHASE_WAIT_CONFIRM
+            abandonSession()
+            stopTracking()
+            cancelInstallConfirm()
+            downloading = false
+            busy.set(false)
+            val msg = if (wasConfirm) {
+                "Install was not confirmed in time. Tap Retry to start the update again."
+            } else {
+                "Install did not finish in time. Tap Retry to start the update again."
+            }
+            val name = r?.versionName
+            val code = r?.versionCode
+            post { listener.onState(ERROR, msg, name, code) }
+        }
+    }
+
+    private val poller = object : Runnable {
+        override fun run() {
+            if (phase == PHASE_NONE) return
+            val r = remote
+            if (isNewVersionInstalled()) {
+                finishInstalled(r)
+                return
+            }
+            if (phase == PHASE_WAIT_CONFIRM) {
+                val name = r?.versionName ?: ""
+                val code = r?.versionCode
+                post {
+                    listener.onState(
+                        READY_TO_INSTALL,
+                        "Waiting for Install confirmation for version " + name + ". Tap the notification or Install on the screen.",
+                        r?.versionName, code
+                    )
+                }
+            } else if (phase == PHASE_COMMIT) {
+                // Show the real session status from PackageInstaller.
+                val info = try {
+                    if (sessionId >= 0) activity.packageManager.packageInstaller.getSessionInfo(sessionId) else null
+                } catch (_: Throwable) {
+                    null
+                }
+                val name = r?.versionName ?: ""
+                val msg = if (info != null) {
+                    "Installing version " + name + "... Android installer session " + sessionId + " is active."
+                } else {
+                    "Install session " + sessionId + " ended. Waiting for Android to report the result..."
+                }
+                post { listener.onState(READY_TO_INSTALL, msg, r?.versionName, r?.versionCode) }
+            }
+            main.postDelayed(this, POLL_MS)
+        }
+    }
+
+    private fun startTracking() {
+        main.removeCallbacks(watchdog)
+        main.removeCallbacks(poller)
+        main.postDelayed(watchdog, 500L)
+        main.postDelayed(poller, POLL_MS)
+    }
+
+    private fun stopTracking() {
+        main.removeCallbacks(watchdog)
+        main.removeCallbacks(poller)
+        phase = PHASE_NONE
+    }
+
+    private fun installedVersionCode(): Long {
+        return try {
+            val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
+            if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+
+    private fun isNewVersionInstalled(): Boolean = installedVersionCode() > currentCode
+
+    private fun abandonSession() {
+        val id = sessionId
+        sessionId = -1
+        if (id >= 0) {
+            try { activity.packageManager.packageInstaller.abandonSession(id) } catch (_: Throwable) {}
+        }
+    }
+
+    private fun finishInstalled(r: Remote?) {
+        stopTracking()
+        abandonSession()
+        cancelInstallConfirm()
+        downloading = false
+        busy.set(false)
+        post {
+            listener.onState(INSTALLED, "Update installed. Open Mirror Pro again to use the new version.", r?.versionName, r?.versionCode)
+        }
+    }
+
+    private fun failUpdate(message: String, name: String?, code: Long?) {
+        stopTracking()
+        abandonSession()
+        cancelInstallConfirm()
+        downloading = false
+        busy.set(false)
+        post { listener.onState(ERROR, message, name, code) }
+    }
+
+    /**
+     * Background install confirmation: a high-priority notification with the PackageInstaller
+     * confirmation Intent. On Android 10+ a background app cannot start the confirmation
+     * activity itself, so the heads-up notification brings it to the front when tapped.
+     */
+    private fun showInstallConfirm(confirm: Intent, r: Remote?) {
+        try {
+            val nm = activity.getSystemService(NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= 26) {
+                val ch = NotificationChannel(
+                    CHANNEL_INSTALL_CONFIRM,
+                    "Install update",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply { description = "Confirmation to install a downloaded Mirror Pro update" }
+                nm.createNotificationChannel(ch)
+            }
+            confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val pi = PendingIntent.getActivity(
+                activity, 2, confirm,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val n = Notification.Builder(activity, CHANNEL_INSTALL_CONFIRM)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("Mirror Pro update ready")
+                .setContentText("Tap to install version " + (r?.versionName ?: "update") + ".")
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_STATUS)
+                .setPriority(Notification.PRIORITY_HIGH)
+                .build()
+            nm.notify(NOTIF_INSTALL_CONFIRM, n)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun cancelInstallConfirm() {
+        try {
+            activity.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_INSTALL_CONFIRM)
+        } catch (_: Throwable) {
         }
     }
 
@@ -291,8 +488,6 @@ class Updater(private val activity: Activity, private val listener: Listener) {
             if (intent == null) return
             val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
             val r = remote
-            downloading = false
-            busy.set(false)
             when (status) {
                 PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                     val confirm: Intent? = if (Build.VERSION.SDK_INT >= 33) {
@@ -300,40 +495,54 @@ class Updater(private val activity: Activity, private val listener: Listener) {
                     } else {
                         @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_INTENT)
                     }
+                    downloading = false
+                    phase = PHASE_WAIT_CONFIRM
+                    deadlineAt = SystemClock.uptimeMillis() + CONFIRM_TIMEOUT_MS
+                    startTracking()
+                    val name = r?.versionName ?: ""
+                    val code = r?.versionCode
                     post {
                         listener.onState(
                             READY_TO_INSTALL,
-                            "Install screen is open. Tap Install to finish. Mirror Pro closes while it updates; open it again and start mirroring after.",
-                            r?.versionName, r?.versionCode
+                            "Waiting for Install confirmation for version " + name + ". Tap the notification or Install on the screen.",
+                            r?.versionName, code
                         )
                     }
                     if (confirm != null) {
-                        try {
-                            confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            activity.startActivity(confirm)
-                        } catch (_: Throwable) {}
+                        // Always post the high-priority notification so the confirmation can be
+                        // brought to the front even when the app is in the background.
+                        showInstallConfirm(confirm, r)
+                        if (foreground) {
+                            try {
+                                val direct = Intent(confirm)
+                                direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                activity.startActivity(direct)
+                            } catch (_: Throwable) {
+                                // Notification is already posted above.
+                            }
+                        }
                     }
                 }
                 PackageInstaller.STATUS_SUCCESS -> {
-                    post {
-                        listener.onState(INSTALLED, "Update installed. Open Mirror Pro again to use the new version.", r?.versionName, r?.versionCode)
-                    }
+                    finishInstalled(r)
                 }
                 else -> {
                     val extra = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
                     val msg = when (status) {
-                        PackageInstaller.STATUS_FAILURE_ABORTED -> "Install cancelled. Tap Update to try again."
-                        PackageInstaller.STATUS_FAILURE_BLOCKED -> "Android blocked the install. Allow installs from Mirror Pro, then tap Update again."
-                        PackageInstaller.STATUS_FAILURE_CONFLICT -> "The install clashed with an existing app. Tap Update to try again."
+                        PackageInstaller.STATUS_FAILURE_ABORTED -> "Install cancelled. Tap Retry to try again."
+                        PackageInstaller.STATUS_FAILURE_BLOCKED -> "Android blocked the install. Allow installs from Mirror Pro, then tap Retry."
+                        PackageInstaller.STATUS_FAILURE_CONFLICT -> "The install clashed with an existing app. Tap Retry to try again."
                         PackageInstaller.STATUS_FAILURE_STORAGE -> "Not enough free space to install the update."
                         PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> "This update cannot be installed on this phone."
-                        PackageInstaller.STATUS_FAILURE_INVALID -> "The downloaded file was not a valid update. Tap Update to try again."
-                        else -> "Install failed" + (if (!extra.isNullOrBlank()) " (" + extra + ")" else "") + ". Tap Update to try again."
+                        PackageInstaller.STATUS_FAILURE_INVALID -> "The downloaded file was not a valid update. Tap Retry to try again."
+                        else -> "Install failed" + (if (!extra.isNullOrBlank()) " (" + extra + ")" else "") + ". Tap Retry to try again."
                     }
-                    post {
-                        val st = if (status == PackageInstaller.STATUS_FAILURE_ABORTED) AVAILABLE else ERROR
-                        listener.onState(st, msg, r?.versionName, r?.versionCode)
-                    }
+                    stopTracking()
+                    abandonSession()
+                    cancelInstallConfirm()
+                    downloading = false
+                    busy.set(false)
+                    post { listener.onState(ERROR, msg, r?.versionName, r?.versionCode) }
                 }
             }
         }

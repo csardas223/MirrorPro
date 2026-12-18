@@ -198,6 +198,7 @@ class MainActivity : Activity() {
                 val hasUpdate = state == Updater.AVAILABLE || state == Updater.NEED_PERMISSION ||
                     (state == Updater.ERROR && updater?.updateAvailable() == true)
                 updateButton.visibility = if (hasUpdate) android.view.View.VISIBLE else android.view.View.GONE
+                updateButton.text = if (state == Updater.ERROR) "Retry" else "Update"
                 val busyState = state == Updater.CHECKING || state == Updater.DOWNLOADING || state == Updater.READY_TO_INSTALL
                 updateButton.isEnabled = !busyState && (state != Updater.NEED_PERMISSION || updater?.updateAvailable() == true)
                 updateCheckButton.isEnabled = state != Updater.CHECKING && state != Updater.DOWNLOADING
@@ -250,6 +251,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        updater?.onActivityPause()
         AppState.removeListener(listener)
         super.onPause()
     }

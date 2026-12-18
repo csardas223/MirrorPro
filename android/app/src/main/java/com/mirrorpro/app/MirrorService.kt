@@ -98,8 +98,8 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
     // Current browser session.
     private var pc: PeerConnection? = null
-    private var dc: DataChannel? = null          // "ctl": control messages (fast path)
-    private var dcBulk: DataChannel? = null      // "blk": phone audio and file chunks
+    @Volatile private var dc: DataChannel? = null          // "ctl": control messages (fast path)
+    @Volatile private var dcBulk: DataChannel? = null      // "blk": phone audio and file chunks
     private var remotePeer: String? = null
     private var connectionId: String? = null
     private var connectionType = "media"
@@ -522,7 +522,9 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                     if (connectionId != myConn) return@execute
                     val label = ch.label()
                     if (label == "ctl") {
-                        dc?.dispose()
+                        val old = dc
+                        dc = null
+                        old?.let { try { it.unregisterObserver(); it.close(); it.dispose() } catch (_: Throwable) {} }
                         dc = ch
                         ch.registerObserver(object : DataChannel.Observer {
                             override fun onBufferedAmountChange(l: Long) {}
@@ -532,12 +534,14 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                             override fun onMessage(buf: DataChannel.Buffer) {
                                 val bytes = ByteArray(buf.data.remaining())
                                 buf.data.get(bytes)
-                                onControl(String(bytes, Charsets.UTF_8)) { o -> send(dc, o) }
+                                onControl(String(bytes, Charsets.UTF_8)) { o -> send(ch, o) }
                             }
                         })
                     } else if (label == "blk") {
                         // Bulk channel: file chunks from the browser; replies still go on "ctl".
-                        dcBulk?.dispose()
+                        val old = dcBulk
+                        dcBulk = null
+                        old?.let { try { it.unregisterObserver(); it.close(); it.dispose() } catch (_: Throwable) {} }
                         dcBulk = ch
                         ch.registerObserver(object : DataChannel.Observer {
                             override fun onBufferedAmountChange(l: Long) {}
@@ -627,16 +631,34 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     private fun closePeer(newStatus: String?) {
         stopAudio()
         audioWanted = false
-        dc?.let { try { it.unregisterObserver(); it.close(); it.dispose() } catch (_: Throwable) {} }
+        // Null the fields before disposing so a send from another thread never touches a disposed channel.
+        val oldCtl = dc
         dc = null
-        dcBulk?.let { try { it.unregisterObserver(); it.close(); it.dispose() } catch (_: Throwable) {} }
+        oldCtl?.let {
+            try { it.unregisterObserver() } catch (_: Throwable) {}
+            try { it.close() } catch (_: Throwable) {}
+            try { it.dispose() } catch (_: Throwable) {}
+        }
+        val oldBulk = dcBulk
         dcBulk = null
-        pc?.let { try { it.close(); it.dispose() } catch (_: Throwable) {} }
+        oldBulk?.let {
+            try { it.unregisterObserver() } catch (_: Throwable) {}
+            try { it.close() } catch (_: Throwable) {}
+            try { it.dispose() } catch (_: Throwable) {}
+        }
+        val oldPc = pc
         pc = null
+        oldPc?.let {
+            try { it.close() } catch (_: Throwable) {}
+            try { it.dispose() } catch (_: Throwable) {}
+        }
         remotePeer = null
         connectionId = null
         remoteDescSet = false
         pendingCandidates.clear()
+        files.clear() // drop partial uploads from the old session
+        // The browser left or failed mid-drag: never leave a touch finger stuck down.
+        try { ControlService.instance?.cancelDrag() } catch (_: Throwable) {}
         if (newStatus != null) status(newStatus)
     }
 
@@ -646,8 +668,20 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     private fun onControl(text: String, reply: (JSONObject) -> Unit) {
         val m = try { JSONObject(text) } catch (_: Exception) { return }
         val t = m.optString("t")
+        if (t == "send") {
+            // Verified Send routine; replies {t:"send", id, ok, how, err} even when control is off.
+            inputHandler.post {
+                val svc = ControlService.instance
+                if (svc == null) {
+                    reply(JSONObject().put("t", "send").put("id", m.optString("id")).put("ok", false).put("how", "").put("err", "control_off"))
+                } else {
+                    svc.handleSend(m, reply)
+                }
+            }
+            return
+        }
         if (t == "tap" || t == "long" || t == "swipe" || t == "down" || t == "move" || t == "up" ||
-            t == "scroll" || t == "key" || t == "text" || t == "ime" || t == "hover"
+            t == "key" || t == "text" || t == "ime" || t == "hover"
         ) {
             // Input goes straight to the high-priority input thread, never behind file or audio work.
             inputHandler.post {
@@ -692,8 +726,12 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             "file" -> worker.execute {
                 val id = m.optString("id")
                 if (id.isNotEmpty()) {
-                    if (files.size >= 4) files.clear()
-                    files[id] = FileSession(sanitizeName(m.optString("name", "file")), m.optString("mime", "application/octet-stream").ifEmpty { "application/octet-stream" })
+                    if (files.size >= 4) {
+                        // Do not throw away uploads already in progress; reject only this new one.
+                        reply(JSONObject().put("t", "file_done").put("id", id).put("ok", false).put("err", "too_many_files"))
+                    } else {
+                        files[id] = FileSession(sanitizeName(m.optString("name", "file")), m.optString("mime", "application/octet-stream").ifEmpty { "application/octet-stream" })
+                    }
                 }
             }
             "file_chunk" -> worker.execute {
@@ -720,7 +758,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                 } else {
                     // Trackpad mode only spawns the cursor on the phone screen; no pad screen opens.
                     ControlService.setTrackpadMode(true)
-                    reply(JSONObject().put("t", "tp_ok"))
+                    reply(JSONObject().put("t", "tp_ok").put("on", true))
                 }
             }
             "tp_close" -> worker.execute {
@@ -737,8 +775,12 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
     private fun send(ch: DataChannel?, o: JSONObject) {
         val c = ch ?: return
-        if (c.state() != DataChannel.State.OPEN) return
-        c.send(DataChannel.Buffer(ByteBuffer.wrap(o.toString().toByteArray(Charsets.UTF_8)), false))
+        try {
+            if (c.state() != DataChannel.State.OPEN) return
+            c.send(DataChannel.Buffer(ByteBuffer.wrap(o.toString().toByteArray(Charsets.UTF_8)), false))
+        } catch (_: Throwable) {
+            // Channel closed/disposed between the state check and send (session teardown race).
+        }
     }
 
     private fun sendInfo() {
@@ -802,12 +844,14 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     private fun sendAudio(bytes: ByteArray, n: Int) {
         if (n <= 0 || bleMode) return
         val c = dcBulk ?: return
-        if (c.state() != DataChannel.State.OPEN) return
-        if (c.bufferedAmount() > 512 * 1024) return
-        val out = ByteArray(n + 1)
-        out[0] = 1
-        System.arraycopy(bytes, 0, out, 1, n)
-        try { c.send(DataChannel.Buffer(ByteBuffer.wrap(out), true)) } catch (_: Throwable) {}
+        try {
+            if (c.state() != DataChannel.State.OPEN) return
+            if (c.bufferedAmount() > 512 * 1024) return
+            val out = ByteArray(n + 1)
+            out[0] = 1
+            System.arraycopy(bytes, 0, out, 1, n)
+            c.send(DataChannel.Buffer(ByteBuffer.wrap(out), true))
+        } catch (_: Throwable) {}
     }
 
     private fun sanitizeName(raw: String): String {
@@ -826,7 +870,13 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         }
         val uri = try { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) } catch (_: Throwable) { null } ?: return "no_store"
         return try {
-            resolver.openOutputStream(uri)?.use { it.write(data) } ?: return "no_stream"
+            val out = resolver.openOutputStream(uri)
+            if (out == null) {
+                // Do not leave a pending, empty row behind in Downloads.
+                try { resolver.delete(uri, null, null) } catch (_: Throwable) {}
+                return "no_stream"
+            }
+            out.use { it.write(data) }
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
@@ -919,6 +969,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         trackpadOn = false
         try { ControlService.setTrackpadMode(false) } catch (_: Throwable) {}
         try { ControlService.instance?.hideHover() } catch (_: Throwable) {}
+        try { ControlService.instance?.cancelDrag() } catch (_: Throwable) {}
         AppState.setPaused(false)
         val done = java.util.concurrent.CountDownLatch(1)
         worker.execute {

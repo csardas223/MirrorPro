@@ -13,36 +13,38 @@ import android.view.WindowManager
 
 /**
  * The mouse pointer shown on the phone's own screen while the Chromebook mouse hovers over the
- * mirrored picture. It is drawn in a TYPE_ACCESSIBILITY_OVERLAY window, which an accessibility
- * service may add without any extra permission. The window is not focusable and not touchable,
- * so it never blocks taps or typing.
+ * mirrored picture (touch mode). It is drawn in a TYPE_ACCESSIBILITY_OVERLAY window, which an
+ * accessibility service may add without any extra permission. The window is not focusable and not
+ * touchable, so it never blocks taps or typing.
  *
  * It uses the same drawing code as the Trackpad mode cursor ([PointerArt]): a sleek rounded arrow,
- * orange fill with a white outline. Coordinates are normalized 0..1 over the real display, so it
- * follows rotation and folding. Only the old and new pointer rectangles are invalidated, and the
- * display size is cached until the configuration changes, so moving the pointer stays smooth.
+ * orange fill with a white outline. Coordinates are normalized 0..1 over the FULL real display
+ * (including the navigation bar), so it follows rotation, folding, and can point at the bottom
+ * navigation buttons. Every position is applied immediately. Only the union of the old and new
+ * pointer rectangles is invalidated, the display size is cached until the configuration changes,
+ * and the window is never relaid out per move, so moving the pointer stays smooth.
  */
 class HoverOverlay(private val svc: AccessibilityService) {
     private var wm: WindowManager? = null
     private var view: PointerView? = null
     private var params: WindowManager.LayoutParams? = null
     private var failed = false
-    private var geom: ControlService.DisplayGeometry? = null
+    private var size: Pair<Int, Int>? = null
     private val density = svc.resources.displayMetrics.density
     private val scale = 26f * density / 22f
 
-    private fun geometry(): ControlService.DisplayGeometry {
-        var g = geom
-        if (g == null) {
-            g = ControlService.displayGeometry(svc)
-            geom = g
+    private fun displaySize(): Pair<Int, Int> {
+        var s = size
+        if (s == null) {
+            s = ControlService.displaySize(svc)
+            size = s
         }
-        return g
+        return s
     }
 
     /** Configuration change (rotation, fold): read the display size again on the next show. */
     fun refreshSize() {
-        geom = null
+        size = null
     }
 
     /** Show the pointer at normalized (nx, ny). Call on the main thread. */
@@ -50,19 +52,16 @@ class HoverOverlay(private val svc: AccessibilityService) {
         if (failed) return
         try {
             val v = view ?: add()
-            val g = geometry()
+            val (w, h) = displaySize()
             val p = params
-            if (p != null && (p.width != g.w || p.height != g.h)) {
-                p.width = g.w
-                p.height = g.h
+            if (p != null && (p.width != w || p.height != h)) {
+                p.width = w
+                p.height = h
                 wm?.updateViewLayout(v, p)
             }
-            val minX = g.safeLeft + 4f * scale
-            val maxX = g.safeRight - 18f * scale
-            val minY = g.safeTop + 2.5f * scale
-            val maxY = g.safeBottom - 19.5f * scale
-            val px = if (minX > maxX) (g.safeLeft + g.safeRight) / 2f else (nx * g.w).coerceIn(minX, maxX)
-            val py = if (minY > maxY) (g.safeTop + g.safeBottom) / 2f else (ny * g.h).coerceIn(minY, maxY)
+            // Clamp the tip to the FULL real display (navigation bar and cutout included).
+            val px = (nx * w).coerceIn(0f, (w - 1).toFloat())
+            val py = (ny * h).coerceIn(0f, (h - 1).toFloat())
             v.place(px, py)
             if (v.visibility != View.VISIBLE) v.visibility = View.VISIBLE
         } catch (_: Throwable) {
@@ -89,16 +88,17 @@ class HoverOverlay(private val svc: AccessibilityService) {
 
     private fun add(): PointerView {
         val w = svc.getSystemService(WindowManager::class.java)
-        val g = geometry()
+        val (dw, dh) = displaySize()
         val v = PointerView(svc)
         val lp = WindowManager.LayoutParams(
-            g.w, g.h,
+            dw, dh,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT,
         )
         lp.gravity = Gravity.TOP or Gravity.START
@@ -106,6 +106,7 @@ class HoverOverlay(private val svc: AccessibilityService) {
         if (Build.VERSION.SDK_INT >= 30) {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
+        v.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         w.addView(v, lp)
         wm = w
         params = lp
@@ -129,6 +130,8 @@ class HoverOverlay(private val svc: AccessibilityService) {
                 invalidate()
                 return
             }
+            if (ox == x && oy == y) return
+            // Only the union of the old and new cursor boxes is redrawn.
             val pad = 2.5f * scale
             val l = (minOf(ox, x) - 4f * scale - pad).toInt().coerceAtLeast(0)
             val t = (minOf(oy, y) - 2.5f * scale - pad).toInt().coerceAtLeast(0)

@@ -8,20 +8,19 @@ import kotlin.math.hypot
  *
  * No Android imports: [TrackpadOverlay] feeds touch samples in and draws/injects what comes out,
  * and JVM unit tests drive the same code (drag over the whole screen, equal axis speed, many small
- * samples, clamping in portrait and landscape, tap landing at the cursor position).
+ * samples, clamping over the FULL real display including the bottom navigation bar, tap landing
+ * at the cursor position).
  *
- * The cursor is drawn at the arrow tip. Its 22x22 unit box (tip at 4, 2.5) is scaled like the
- * page's pointer, so the clamp keeps the whole arrow inside the safe display rectangle.
+ * The cursor is drawn at the arrow tip. The tip is clamped to the full real display rectangle
+ * (0..W-1, 0..H-1, including the navigation bar and cutout area), so it can reach every pixel at
+ * the bottom edge and every navigation button. The arrow itself may extend past an edge and is
+ * simply clipped by the display there.
  */
 class TrackpadCursor {
     var displayW = 1f
         private set
     var displayH = 1f
         private set
-    private var safeL = 0f
-    private var safeT = 0f
-    private var safeR = 1f
-    private var safeB = 1f
     private var extL = 0f
     private var extT = 0f
     private var extR = 0f
@@ -32,25 +31,22 @@ class TrackpadCursor {
         private set
     private var placed = false
 
-    /** Left edge of the whole pointer box (drawing and tests). */
+    /** Bounds of the whole pointer box (drawing and dirty rects). */
     val boxLeft: Float get() = x - extL
     val boxTop: Float get() = y - extT
     val boxRight: Float get() = x + extR
     val boxBottom: Float get() = y + extB
 
     /**
-     * Screen size (px), safe rectangle to stay inside (px, already without insets) and the pointer
-     * scale (26dp / 22). On a size change (rotation) the relative position is kept, then clamped.
+     * Full real display size in pixels (current rotation) and pointer scale (26dp / 22).
+     * No inset is subtracted: the cursor tip can reach every pixel, including the bottom
+     * navigation bar. On a size change (rotation) the relative position is kept, then clamped.
      */
-    fun setBounds(displayW: Int, displayH: Int, safeLeft: Int, safeTop: Int, safeRight: Int, safeBottom: Int, scale: Float) {
+    fun setBounds(displayW: Int, displayH: Int, scale: Float) {
         val oldW = this.displayW
         val oldH = this.displayH
         this.displayW = displayW.coerceAtLeast(1).toFloat()
         this.displayH = displayH.coerceAtLeast(1).toFloat()
-        safeL = safeLeft.toFloat()
-        safeT = safeTop.toFloat()
-        safeR = safeRight.toFloat()
-        safeB = safeBottom.toFloat()
         extL = 4f * scale
         extT = 2.5f * scale
         extR = 18f * scale
@@ -82,13 +78,10 @@ class TrackpadCursor {
         clamp()
     }
 
+    /** Keep the tip inside the real display: 0..W-1 and 0..H-1 (bottom edge included). */
     fun clamp() {
-        val minX = safeL + extL
-        val maxX = safeR - extR
-        val minY = safeT + extT
-        val maxY = safeB - extB
-        x = if (minX > maxX) (safeL + safeR) / 2f else x.coerceIn(minX, maxX)
-        y = if (minY > maxY) (safeT + safeB) / 2f else y.coerceIn(minY, maxY)
+        x = x.coerceIn(0f, (displayW - 1f).coerceAtLeast(0f))
+        y = y.coerceIn(0f, (displayH - 1f).coerceAtLeast(0f))
     }
 }
 
@@ -135,6 +128,8 @@ class TrackpadEngine(
     private var twoStartX = 0f
     private var twoStartY = 0f
     private var twoLastY = 0f
+    private var twoFirstDownX = 0f
+    private var twoFirstDownY = 0f
     private var twoAcc = 0f
     private var twoMoved = false
     private var twoDownAt = 0L
@@ -244,30 +239,35 @@ class TrackpadEngine(
         state = State.IDLE
         pendingDrag = false
         twoTapPending = false
+        twoAcc = 0f
         return out
     }
 
-    /** Second finger down: scroll mode (ends a phone drag first). */
-    fun onSecondDown(avgX: Float, avgY: Float, t: Long): List<PadAction> {
+    /** Second finger down: scroll mode. While a phone drag is active, the second finger is ignored. */
+    fun onSecondDown(avgX: Float, avgY: Float, firstX: Float, firstY: Float, t: Long): List<PadAction> {
+        if (state == State.DRAG) return emptyList()
         val out = ArrayList<PadAction>(1)
-        if (state == State.DRAG) out.add(PadAction.DragUp(cursor.x, cursor.y))
         state = State.SCROLL
         twoDownAt = t
         twoStartX = avgX
         twoStartY = avgY
         twoLastY = avgY
+        twoFirstDownX = firstX
+        twoFirstDownY = firstY
         twoAcc = 0f
         twoMoved = false
         twoTapPending = false
         return out
     }
 
-    /** Average point of the two fingers while scrolling. */
-    fun onTwoFingerMove(avgX: Float, avgY: Float, t: Long): List<PadAction> {
+    /** Average point of the two fingers while scrolling. [firstX]/[firstY] are finger 0. */
+    fun onTwoFingerMove(avgX: Float, avgY: Float, firstX: Float, firstY: Float, t: Long): List<PadAction> {
         if (state != State.SCROLL) return emptyList()
         val dy = avgY - twoLastY
         twoLastY = avgY
-        if (hypot((avgX - twoStartX).toDouble(), (avgY - twoStartY).toDouble()).toFloat() > slopPx) twoMoved = true
+        // Audit fix: compare the first finger with its own down position (not the midpoint with
+        // the first finger's down position, which missed movement when both fingers moved).
+        if (hypot((firstX - twoFirstDownX).toDouble(), (firstY - twoFirstDownY).toDouble()).toFloat() > slopPx) twoMoved = true
         twoAcc += dy
         if (abs(twoAcc) >= scrollStepPx) {
             val a = PadAction.Scroll(cursor.x, cursor.y, twoAcc)

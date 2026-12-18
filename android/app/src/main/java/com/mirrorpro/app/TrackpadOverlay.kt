@@ -19,23 +19,24 @@ import kotlin.math.abs
 /**
  * Trackpad mode on the phone's own screen. No pad screen: the phone keeps showing its home screen
  * or whatever app is open, and a cursor is drawn on top of it in a TYPE_ACCESSIBILITY_OVERLAY
- * window. The whole phone screen, edge to edge, is the touch surface for that cursor.
+ * window. The whole phone screen, edge to edge (including the bottom navigation bar), is the
+ * touch surface for that cursor.
  *
- *  - One finger drag anywhere moves the cursor with the finger (1:1 on both axes, every touch
- *    sample applied in order, drawn once per frame). The app under the finger is not touched.
- *  - Quick tap: a real tap on the phone at the cursor position (never the finger position).
- *  - Hold still ~0.5 s: long press at the cursor. Moving after the hold drags at the cursor.
- *  - Tap, then a quick second touch and move: drag at the cursor.
- *  - Two fingers up/down: scroll the app at the cursor; quick two-finger tap: long press.
+ * Android 14+ (API 34): touches are captured with AccessibilityService.onMotionEvent and
+ * motionEventSources = SOURCE_TOUCHSCREEN. The cursor overlay stays FLAG_NOT_TOUCHABLE the whole
+ * time, so injected gestures reach the app / system window under the cursor directly and there is
+ * no click-through relayout per tap.
  *
- * The cursor never leaves the display: [TrackpadCursor] clamps the whole pointer box inside the
- * safe display rectangle (without system bar / cutout insets), in portrait and in landscape.
+ * Android 10-13 (fallback): the overlay itself takes the touches. Every gesture that starts a new
+ * touch stream is dispatched while the window is briefly click-through (FLAG_NOT_TOUCHABLE).
+ * A finger that is already down keeps being delivered to the overlay (Android only cancels a
+ * touch when its window is removed), so holds and drags keep tracking.
  *
- * Injected touches (dispatchGesture) only reach the app below when this overlay does not take
- * them, so every gesture that starts a new touch stream is dispatched while the window is briefly
- * click-through (FLAG_NOT_TOUCHABLE). A finger that is already down keeps being delivered to the
- * overlay (Android only cancels a touch when its window is removed), so holds and drags keep
- * tracking. Continued drag strokes go to the app touch stream that was already started.
+ * Cursor drawing: prebuilt Path and Paints, no allocation in onDraw, no animators, no window
+ * relayout per move. Every historical touch sample is applied in order and only the union dirty
+ * rect of the old and new cursor boxes is invalidated. The cursor tip is clamped to the FULL real
+ * display (including the navigation bar), so it can reach Back / Home / Recents and the gesture
+ * navigation area at the bottom edge.
  */
 class TrackpadOverlay(private val svc: ControlService) {
     private val main = Handler(Looper.getMainLooper())
@@ -55,7 +56,10 @@ class TrackpadOverlay(private val svc: ControlService) {
     private var params: WindowManager.LayoutParams? = null
     private var failed = false
 
-    // Click-through bookkeeping for injected gestures.
+    /** True when API 34+ onMotionEvent capture is active (overlay always NOT_TOUCHABLE). */
+    private var motionMode = false
+
+    // Legacy (touchable overlay) click-through bookkeeping for injected gestures.
     private var clickThrough = false
     private var clickThroughSince = 0L
     private var pending: Injection? = null
@@ -79,19 +83,27 @@ class TrackpadOverlay(private val svc: ControlService) {
     fun show(): Boolean {
         if (failed) return false
         return try {
-            val g = ControlService.displayGeometry(svc)
-            cursor.setBounds(g.w, g.h, g.safeLeft, g.safeTop, g.safeRight, g.safeBottom, scale)
+            val (w, h) = ControlService.displaySize(svc)
             val v = view
             if (v == null) {
-                val nv = add(g) ?: return false
+                // Prefer the Android 14+ touch-capture path (overlay never takes touches).
+                motionMode = svc.startMotionCapture()
+                cursor.setBounds(w, h, scale)
+                val nv = add(w, h)
+                if (nv == null) {
+                    if (motionMode) { motionMode = false; svc.stopMotionCapture() }
+                    return false
+                }
                 nv.invalidate()
             } else {
-                updateWindowSize(g)
+                cursor.setBounds(w, h, scale)
+                updateWindowSize(w, h)
                 v.invalidate()
             }
             true
         } catch (_: Throwable) {
             failed = true
+            if (motionMode) { motionMode = false; svc.stopMotionCapture() }
             false
         }
     }
@@ -101,12 +113,10 @@ class TrackpadOverlay(private val svc: ControlService) {
         val v = view ?: return
         if (failed) return
         try {
-            val g = ControlService.displayGeometry(svc)
-            val ox = cursor.x
-            val oy = cursor.y
-            cursor.setBounds(g.w, g.h, g.safeLeft, g.safeTop, g.safeRight, g.safeBottom, scale)
-            updateWindowSize(g)
-            v.invalidateDirty(ox, oy, cursor.x, cursor.y)
+            val (w, h) = ControlService.displaySize(svc)
+            cursor.setBounds(w, h, scale)
+            updateWindowSize(w, h)
+            v.invalidateDirty(cursor.boxLeft, cursor.boxTop, cursor.boxRight, cursor.boxBottom)
         } catch (_: Throwable) {
         }
     }
@@ -127,6 +137,10 @@ class TrackpadOverlay(private val svc: ControlService) {
             } catch (_: Throwable) {
             }
         }
+        if (motionMode) {
+            motionMode = false
+            try { svc.stopMotionCapture() } catch (_: Throwable) {}
+        }
         try {
             view?.let { wm?.removeView(it) }
         } catch (_: Throwable) {
@@ -140,17 +154,19 @@ class TrackpadOverlay(private val svc: ControlService) {
 
     fun destroy() = hide()
 
-    private fun add(g: ControlService.DisplayGeometry): PadView? {
-        val w = svc.getSystemService(WindowManager::class.java) ?: return null
+    private fun add(w: Int, h: Int): PadView? {
+        val win = svc.getSystemService(WindowManager::class.java) ?: return null
         val v = PadView(svc)
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+        if (motionMode) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         val lp = WindowManager.LayoutParams(
-            g.w, g.h,
+            w, h,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            flags,
             PixelFormat.TRANSLUCENT,
         )
         lp.gravity = Gravity.TOP or Gravity.START
@@ -158,19 +174,19 @@ class TrackpadOverlay(private val svc: ControlService) {
         if (Build.VERSION.SDK_INT >= 30) {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
-        w.addView(v, lp)
-        wm = w
+        win.addView(v, lp)
+        wm = win
         params = lp
         view = v
         return v
     }
 
-    private fun updateWindowSize(g: ControlService.DisplayGeometry) {
+    private fun updateWindowSize(w: Int, h: Int) {
         val v = view ?: return
         val p = params ?: return
-        if (p.width != g.w || p.height != g.h) {
-            p.width = g.w
-            p.height = g.h
+        if (p.width != w || p.height != h) {
+            p.width = w
+            p.height = h
             try {
                 wm?.updateViewLayout(v, p)
             } catch (_: Throwable) {
@@ -178,25 +194,48 @@ class TrackpadOverlay(private val svc: ControlService) {
         }
     }
 
-    // ---------------- touch surface ----------------
+    // ---------------- touch capture ----------------
+
+    /** Called by ControlService.onMotionEvent on API 34+ when motion capture is active. */
+    fun onMotionEvent(e: MotionEvent) {
+        if (!motionMode || view == null) return
+        handleTouch(e)
+    }
 
     private fun handleTouch(e: MotionEvent): Boolean {
         val now = SystemClock.uptimeMillis()
         val action = e.actionMasked
-        if (swallowing) {
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) swallowing = false
-            return true
-        }
-        if (action == MotionEvent.ACTION_DOWN && pending != null && now <= guardUntil &&
-            abs(e.x - guardX) <= guardRadius && abs(e.y - guardY) <= guardRadius) {
-            // Our own injected tap landed on the overlay (window not click-through yet): ignore
-            // this touch stream and retry the gesture after a longer wait.
-            pending?.swallowed = true
-            swallowing = true
-            return true
+        if (!motionMode) {
+            if (swallowing) {
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) swallowing = false
+                return true
+            }
+            if (action == MotionEvent.ACTION_DOWN && pending != null && now <= guardUntil &&
+                abs(e.x - guardX) <= guardRadius && abs(e.y - guardY) <= guardRadius) {
+                // Our own injected tap landed on the overlay (window not click-through yet): ignore
+                // this touch stream and retry the gesture after a longer wait.
+                pending?.swallowed = true
+                swallowing = true
+                return true
+            }
         }
         val oldX = cursor.x
         val oldY = cursor.y
+        var minX = oldX
+        var maxX = oldX
+        var minY = oldY
+        var maxY = oldY
+        var moved = false
+        fun took(): Boolean {
+            val x = cursor.x
+            val y = cursor.y
+            moved = true
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
+            return x != oldX || y != oldY
+        }
         val t = e.eventTime
         when (action) {
             MotionEvent.ACTION_DOWN -> {
@@ -209,26 +248,32 @@ class TrackpadOverlay(private val svc: ControlService) {
                 if (e.pointerCount >= 2) {
                     val ax = (e.getX(0) + e.getX(1)) / 2f
                     val ay = (e.getY(0) + e.getY(1)) / 2f
-                    runActions(engine.onSecondDown(ax, ay, t))
+                    runActions(engine.onSecondDown(ax, ay, e.getX(0), e.getY(0), t))
                 }
             }
             MotionEvent.ACTION_MOVE -> {
                 if (engine.state == TrackpadEngine.State.SCROLL && e.pointerCount >= 2) {
                     val hs = e.historySize
                     for (h in 0 until hs) {
-                        val ax = (e.getHistoricalX(0, h) + e.getHistoricalX(1, h)) / 2f
-                        val ay = (e.getHistoricalY(0, h) + e.getHistoricalY(1, h)) / 2f
-                        runActions(engine.onTwoFingerMove(ax, ay, e.getHistoricalEventTime(h)))
+                        val f0x = e.getHistoricalX(0, h)
+                        val f0y = e.getHistoricalY(0, h)
+                        val ax = (f0x + e.getHistoricalX(1, h)) / 2f
+                        val ay = (f0y + e.getHistoricalY(1, h)) / 2f
+                        runActions(engine.onTwoFingerMove(ax, ay, f0x, f0y, e.getHistoricalEventTime(h)))
                     }
-                    val ax = (e.getX(0) + e.getX(1)) / 2f
-                    val ay = (e.getY(0) + e.getY(1)) / 2f
-                    runActions(engine.onTwoFingerMove(ax, ay, t))
+                    val f0x = e.getX(0)
+                    val f0y = e.getY(0)
+                    val ax = (f0x + e.getX(1)) / 2f
+                    val ay = (f0y + e.getY(1)) / 2f
+                    runActions(engine.onTwoFingerMove(ax, ay, f0x, f0y, t))
                 } else if (e.pointerCount == 1) {
                     val hs = e.historySize
                     for (h in 0 until hs) {
                         runActions(engine.onMove(e.getHistoricalX(0, h), e.getHistoricalY(0, h), e.getHistoricalEventTime(h)))
+                        if (took()) { /* cursor moved for this sample */ }
                     }
                     runActions(engine.onMove(e.x, e.y, t))
+                    took()
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
@@ -245,17 +290,21 @@ class TrackpadOverlay(private val svc: ControlService) {
             }
         }
         val v = view ?: return true
-        if (cursor.x != oldX || cursor.y != oldY) v.invalidateDirty(oldX, oldY, cursor.x, cursor.y)
+        if (moved) v.invalidateDirty(minX, minY, maxX, maxY)
         return true
     }
 
     private fun runActions(actions: List<PadAction>) {
         for (a in actions) when (a) {
-            is PadAction.Tap -> injectNew({ svc.tapAt(cursor.x, cursor.y) })
-            is PadAction.LongPress -> injectNew({ svc.longPressAt(cursor.x, cursor.y) })
+            is PadAction.Tap -> inject({ svc.tapAt(cursor.x, cursor.y) })
+            is PadAction.LongPress -> inject({ svc.longPressAt(cursor.x, cursor.y) })
             is PadAction.DragDown -> {
                 dragUpWaiting = false
-                injectNew({ dragStartAction() })
+                if (motionMode) {
+                    try { dragStartAction() } catch (_: Throwable) {}
+                } else {
+                    injectNew({ dragStartAction() })
+                }
             }
             is PadAction.DragMove -> if (dragDownSent) svc.dragMoveAt(cursor.x, cursor.y)
             is PadAction.DragUp -> {
@@ -268,7 +317,7 @@ class TrackpadOverlay(private val svc: ControlService) {
             }
             is PadAction.Scroll -> {
                 val dy = a.dyPx
-                injectNew({ svc.scrollAt(cursor.x, cursor.y, dy) })
+                inject({ svc.scrollAt(cursor.x, cursor.y, dy) })
             }
         }
     }
@@ -285,7 +334,16 @@ class TrackpadOverlay(private val svc: ControlService) {
         }
     }
 
-    // ---------------- click-through injection ----------------
+    /** Run an action: direct when the overlay is click-through (API 34+), else via the toggle. */
+    private fun inject(action: () -> Unit) {
+        if (motionMode) {
+            try { action() } catch (_: Throwable) {}
+        } else {
+            injectNew(action)
+        }
+    }
+
+    // ---------------- legacy click-through injection (Android 10-13) ----------------
 
     private fun injectNew(action: () -> Unit, restoreMs: Long = 90L) {
         val p = pending
@@ -334,6 +392,7 @@ class TrackpadOverlay(private val svc: ControlService) {
     }
 
     private fun setClickThrough(on: Boolean) {
+        if (motionMode) return
         if (on == clickThrough) return
         clickThrough = on
         clickThroughSince = SystemClock.uptimeMillis()
@@ -341,6 +400,7 @@ class TrackpadOverlay(private val svc: ControlService) {
     }
 
     private fun applyWindowFlags() {
+        if (motionMode) return
         val v = view ?: return
         val p = params ?: return
         val w = wm ?: return
@@ -360,6 +420,11 @@ class TrackpadOverlay(private val svc: ControlService) {
         private val stroke: Paint = PointerArt.newStroke()
         private val path: Path = PointerArt.buildPath()
 
+        init {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+
+        /** Invalidate the union dirty rectangle of the old and new cursor boxes. */
         fun invalidateDirty(ax: Float, ay: Float, bx: Float, by: Float) {
             val pad = 2.5f * scale
             val l = (minOf(ax, bx) - 4f * scale - pad).toInt().coerceAtLeast(0)
@@ -374,7 +439,10 @@ class TrackpadOverlay(private val svc: ControlService) {
         }
 
         @SuppressLint("ClickableViewAccessibility")
-        override fun onTouchEvent(event: MotionEvent): Boolean = handleTouch(event)
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (motionMode) return false
+            return handleTouch(event)
+        }
     }
 
     companion object {
