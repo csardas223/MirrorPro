@@ -1,0 +1,112 @@
+package com.mirrorpro.app
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.view.Surface
+import org.webrtc.CapturerObserver
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoCapturer
+import org.webrtc.VideoFrame
+import org.webrtc.VideoSink
+
+/**
+ * Screen capturer modelled on org.webrtc.ScreenCapturerAndroid, with one key difference:
+ * size changes use VirtualDisplay.resize() instead of release + create. On Android 14+
+ * a MediaProjection may create only ONE virtual display, so the stock capturer's
+ * changeCaptureFormat() would throw after a rotation or fold.
+ */
+class ScreenCapture(
+    private val permissionData: Intent,
+    private val callback: MediaProjection.Callback,
+) : VideoCapturer, VideoSink {
+
+    private var helper: SurfaceTextureHelper? = null
+    private var observer: CapturerObserver? = null
+    private var context: Context? = null
+    private var projection: MediaProjection? = null
+    private var display: VirtualDisplay? = null
+    private var surface: Surface? = null
+    private var width = 0
+    private var height = 0
+    private var disposed = false
+
+    override fun initialize(helper: SurfaceTextureHelper, ctx: Context, observer: CapturerObserver) {
+        this.helper = helper
+        this.context = ctx
+        this.observer = observer
+    }
+
+    @Synchronized
+    override fun startCapture(w: Int, h: Int, fps: Int) {
+        check(!disposed) { "disposed" }
+        val h0 = helper ?: error("not initialized")
+        width = w; height = h
+        val mpm = context!!.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val p = mpm.getMediaProjection(Activity.RESULT_OK, permissionData)
+            ?: error("MediaProjection was refused")
+        projection = p
+        // Android 14: the callback must be registered before createVirtualDisplay.
+        p.registerCallback(callback, h0.handler)
+        h0.setTextureSize(w, h)
+        val s = Surface(h0.surfaceTexture)
+        surface = s
+        display = p.createVirtualDisplay(
+            "MirrorPro", w, h, DPI,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, s, null, null,
+        )
+        observer?.onCapturerStarted(true)
+        h0.startListening(this)
+    }
+
+    /** Resize in place (rotation, fold/unfold). Safe to call from any thread. */
+    @Synchronized
+    fun resize(w: Int, h: Int) {
+        if (disposed || (w == width && h == height)) return
+        width = w; height = h
+        val h0 = helper ?: return
+        h0.handler.post {
+            try {
+                h0.setTextureSize(w, h)
+                display?.resize(w, h, DPI)
+                display?.surface = surface
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    @Synchronized
+    override fun stopCapture() {
+        val h0 = helper ?: return
+        val done = java.util.concurrent.CountDownLatch(1)
+        h0.handler.post {
+            try {
+                h0.stopListening()
+                display?.release(); display = null
+                surface?.release(); surface = null
+                projection?.unregisterCallback(callback)
+                projection?.stop(); projection = null
+                observer?.onCapturerStopped()
+            } catch (_: Throwable) {
+            } finally {
+                done.countDown()
+            }
+        }
+        done.await(2, java.util.concurrent.TimeUnit.SECONDS)
+    }
+
+    override fun changeCaptureFormat(w: Int, h: Int, fps: Int) = resize(w, h)
+
+    @Synchronized
+    override fun dispose() { disposed = true }
+
+    override fun isScreencast(): Boolean = true
+
+    override fun onFrame(frame: VideoFrame) { observer?.onFrameCaptured(frame) }
+
+    companion object { private const val DPI = 400 }
+}
