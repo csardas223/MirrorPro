@@ -13,6 +13,8 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 
@@ -24,6 +26,9 @@ class MainActivity : Activity() {
     private lateinit var newCodeButton: Button
     private lateinit var controlButton: Button
     private lateinit var controlNote: TextView
+    private lateinit var modeGroup: RadioGroup
+    private lateinit var wifiRadio: RadioButton
+    private lateinit var bleRadio: RadioButton
     private val listener: () -> Unit = { refresh() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,6 +52,19 @@ class MainActivity : Activity() {
             setOnClickListener { AppState.newCode(this@MainActivity); refresh() }
         }
         col.addView(newCodeButton)
+
+        col.addView(label("Mode").apply { setPadding(0, dp(16), 0, 0) })
+        wifiRadio = RadioButton(this).apply { id = android.view.View.generateViewId(); text = "Wi-Fi" }
+        bleRadio = RadioButton(this).apply { id = android.view.View.generateViewId(); text = "Bluetooth" }
+        modeGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            addView(wifiRadio); addView(bleRadio)
+            check(if (savedMode() == MirrorService.MODE_BLE) bleRadio.id else wifiRadio.id)
+            setOnCheckedChangeListener { _, id ->
+                prefs().edit().putString("mode", if (id == bleRadio.id) MirrorService.MODE_BLE else MirrorService.MODE_WIFI).apply()
+            }
+        }
+        col.addView(modeGroup)
 
         startButton = Button(this).apply { setOnClickListener { onStartStop() } }
         col.addView(startButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(16) })
@@ -77,7 +95,12 @@ class MainActivity : Activity() {
         col.addView(label("On the Chromebook open " + getString(R.string.web_url)).apply { setPadding(0, dp(24), 0, 0) })
 
         setContentView(ScrollView(this).apply { addView(col) })
+        if (!AppState.running) restoreName(this) // in case a Bluetooth session was killed mid-way
     }
+
+    private fun prefs() = getSharedPreferences("mirrorpro", MODE_PRIVATE)
+    private fun savedMode() = prefs().getString("mode", MirrorService.MODE_WIFI) ?: MirrorService.MODE_WIFI
+    private fun isBle() = savedMode() == MirrorService.MODE_BLE
 
     override fun onResume() {
         super.onResume()
@@ -95,6 +118,8 @@ class MainActivity : Activity() {
         codeView.text = AppState.code(this)
         startButton.text = if (running) "Stop" else "Start"
         newCodeButton.isEnabled = !running
+        wifiRadio.isEnabled = !running
+        bleRadio.isEnabled = !running
         statusView.text = "Status: " + AppState.status
         val enabled = ControlService.isEnabled(this)
         controlButton.text = if (enabled) "Control enabled" else "Enable control"
@@ -108,6 +133,35 @@ class MainActivity : Activity() {
             startService(Intent(this, MirrorService::class.java).setAction(MirrorService.ACTION_STOP))
             return
         }
+        if (isBle()) {
+            if (Build.VERSION.SDK_INT >= 31) {
+                val need = arrayOf(Manifest.permission.BLUETOOTH_ADVERTISE, Manifest.permission.BLUETOOTH_CONNECT)
+                    .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                if (need.isNotEmpty()) { requestPermissions(need.toTypedArray(), REQ_BT); return }
+            }
+            if (!bluetoothOn()) { askBluetoothOn(); return }
+        }
+        askNotifThenCapture()
+    }
+
+    private fun bluetoothOn(): Boolean =
+        getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter?.isEnabled == true
+
+    @android.annotation.SuppressLint("MissingPermission") // BLUETOOTH_CONNECT was checked just before
+    private fun askBluetoothOn() {
+        if (getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter == null) {
+            statusView.text = "Status: This phone has no Bluetooth"
+            return
+        }
+        @Suppress("DEPRECATION")
+        try {
+            startActivityForResult(Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE), REQ_BT_ON)
+        } catch (_: Throwable) {
+            statusView.text = "Status: Turn on Bluetooth, then press Start"
+        }
+    }
+
+    private fun askNotifThenCapture() {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -120,6 +174,10 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_NOTIF) askForCapture() // works either way; the notification is just hidden if denied
+        if (requestCode == REQ_BT) {
+            if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) onStartStop()
+            else statusView.text = "Status: Bluetooth mode needs the Nearby devices permission"
+        }
     }
 
     private fun askForCapture() {
@@ -132,6 +190,10 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_BT_ON) {
+            if (bluetoothOn()) askNotifThenCapture() else statusView.text = "Status: Bluetooth is off"
+            return
+        }
         if (requestCode != REQ_CAPTURE) return
         if (resultCode != RESULT_OK || data == null) {
             statusView.text = "Status: Screen capture was not allowed"
@@ -140,6 +202,7 @@ class MainActivity : Activity() {
         val i = Intent(this, MirrorService::class.java)
             .setAction(MirrorService.ACTION_START)
             .putExtra(MirrorService.EXTRA_DATA, data)
+            .putExtra(MirrorService.EXTRA_MODE, savedMode())
         startForegroundService(i)
     }
 
@@ -148,5 +211,7 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_NOTIF = 10
         private const val REQ_CAPTURE = 11
+        private const val REQ_BT = 12
+        private const val REQ_BT_ON = 13
     }
 }

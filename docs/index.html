@@ -16,7 +16,8 @@
   #screen { position: relative; height: calc(100vh - 170px); min-height: 240px; aspect-ratio: 9 / 22;
             max-width: 100%; border: 1px solid GrayText; background: #000; touch-action: none;
             user-select: none; -webkit-user-select: none; cursor: default; }
-  #video { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; }
+  #video, #canvas { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; }
+  #canvas[hidden], #video[hidden] { display: none; }
   #msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
          text-align: center; padding: 16px; color: #ccc; pointer-events: none; }
   #bar { display: flex; justify-content: center; gap: 6px; flex-wrap: wrap; }
@@ -30,6 +31,7 @@
   <label for="code">Code</label>
   <input id="code" maxlength="6" autocomplete="off" spellcheck="false" placeholder="ABC123">
   <button id="connect">Connect</button>
+  <button id="ble">Bluetooth</button>
   <span id="status">Not connected</span>
   <span id="stats" hidden></span>
   <button class="linkbtn" id="statsToggle">stats</button>
@@ -38,6 +40,7 @@
 <div id="stage">
   <div id="screen">
     <video id="video" autoplay playsinline muted></video>
+    <canvas id="canvas" hidden></canvas>
     <div id="msg">Start Mirror Pro on the phone and enter its code.</div>
   </div>
 </div>
@@ -61,6 +64,7 @@
     <li>Open Mirror Pro and tap Start, then allow screen sharing (choose the entire screen).</li>
     <li>Tap Enable control and turn on "Mirror Pro control". On Samsung, if the switch is greyed out: Settings, Apps, Mirror Pro, the ⋮ menu, Allow restricted settings, then turn it on.</li>
     <li>Type the 6-character code shown on the phone into the box above and press Connect.</li>
+    <li>Bluetooth mode (no Wi-Fi needed, for school networks and VPNs): on the phone pick Bluetooth, tap Start and allow Nearby devices, then press Bluetooth here and pick MirrorPro-&lt;code&gt;. Lower picture quality, about 3 to 8 fps.</li>
   </ol>
   <p>Mouse: click to tap, hold half a second for a long press, drag to swipe, wheel to scroll. Esc is Back. Typing goes into the text box; Enter sends it (Enter or Backspace in an empty box are sent as keys). Both devices on the same Wi-Fi works best.</p>
 </details>
@@ -81,7 +85,8 @@
 
   var $ = function (id) { return document.getElementById(id); };
   var codeEl = $("code"), connectBtn = $("connect"), statusEl = $("status"), statsEl = $("stats");
-  var screen = $("screen"), video = $("video"), msgEl = $("msg"), textEl = $("text");
+  var screen = $("screen"), video = $("video"), canvas = $("canvas"), msgEl = $("msg"), textEl = $("text");
+  var bleBtn = $("ble");
 
   var ws = null, pc = null, dc = null, hbTimer = null, pingTimer = null, statsTimer = null, timeoutTimer = null, retryTimer = null;
   var myId = "", dst = "", connId = "", pendingCands = [], remoteSet = false;
@@ -259,21 +264,27 @@
     setMsg("Disconnected");
   }
 
-  connectBtn.onclick = function () { if (wanted) disconnect(); else connect(); };
+  connectBtn.onclick = function () { if (bleOn) return; if (wanted) disconnect(); else connect(); };
   codeEl.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); if (!wanted) connect(); } });
   window.addEventListener("pagehide", function () { if (dst && ws) wsSend({ type: "LEAVE", dst: dst }); });
 
   // ---------------- control channel ----------------
 
-  function send(o) { if (dc && dc.readyState === "open") dc.send(JSON.stringify(o)); }
+  function send(o) {
+    if (bleOn) { bleSend(o); return; }
+    if (dc && dc.readyState === "open") dc.send(JSON.stringify(o));
+  }
+  function linkOpen() { return bleOn ? !!bleCtl : !!(dc && dc.readyState === "open"); }
 
   function onCtlOpen() {
     var id = 0;
     pingTimer = setInterval(function () { send({ t: "ping", id: ++id, ts: performance.now() }); }, 1000);
   }
 
-  function onCtlMessage(ev) {
-    var m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+  function onCtlMessage(ev) { onPhoneJson(ev.data); }
+
+  function onPhoneJson(text) {
+    var m; try { m = JSON.parse(text); } catch (e) { return; }
     if (m.t === "pong" && typeof m.ts === "number") rtt = Math.round(performance.now() - m.ts);
     else if (m.t === "info") {
       info = m;
@@ -286,6 +297,185 @@
     }
   }
 
+
+  // ---------------- Bluetooth mode (Web Bluetooth, GATT central) ----------------
+
+  var BLE_SERVICE = "8a1f0001-4d50-4f52-9a3c-6d6972726f72";
+  var BLE_FRAME = "8a1f0002-4d50-4f52-9a3c-6d6972726f72";
+  var BLE_CTL = "8a1f0003-4d50-4f52-9a3c-6d6972726f72";
+  var BLE_INFO = "8a1f0004-4d50-4f52-9a3c-6d6972726f72";
+  var BLE_OFF_MSG = "Bluetooth isn't available in this browser (school admins can turn it off).";
+  var bleOn = false, bleDev = null, bleCtl = null, bleQ = Promise.resolve(), blePending = 0, bleWanted = false, bleRetries = 0;
+  var fr = { id: -1, count: 0, got: 0, parts: null, done: true };
+  var decoding = false, nextBlob = null, ctx2d = null;
+  var bleFrames = 0, bleBytes = 0, bleStatAt = 0, blePing = null;
+
+  function bleUnavailable() {
+    setStatus(BLE_OFF_MSG);
+    setMsg(BLE_OFF_MSG);
+  }
+
+  function bleStart() {
+    if (wanted) disconnect();
+    if (!navigator.bluetooth || !navigator.bluetooth.requestDevice) { bleUnavailable(); return; }
+    var req;
+    try {
+      // Called straight from the click so Chrome sees the user gesture.
+      req = navigator.bluetooth.requestDevice({ filters: [{ services: [BLE_SERVICE] }], optionalServices: [BLE_SERVICE] });
+    } catch (e) { bleUnavailable(); return; }
+    req.then(function (dev) {
+      if (!dev) return;
+      bleDev = dev;
+      bleWanted = true; bleRetries = 0;
+      dev.addEventListener("gattserverdisconnected", onBleGone);
+      return bleConnect();
+    }).catch(function (e) {
+      var n = e && e.name;
+      var avail = navigator.bluetooth.getAvailability ? navigator.bluetooth.getAvailability() : Promise.resolve(true);
+      avail.catch(function () { return true; }).then(function (ok) {
+        if (n === "SecurityError" || n === "NotAllowedError" || n === "NotSupportedError" || n === "TypeError") { bleUnavailable(); return; }
+        if (!ok) { setStatus("Bluetooth is off on this computer"); setMsg("Turn on Bluetooth on this computer, then press Bluetooth again."); return; }
+        if (n === "NotFoundError") { setStatus("No phone chosen. On the phone pick Bluetooth and tap Start, then try again."); return; }
+        setStatus("Bluetooth error: " + (e && e.message || e));
+      });
+    });
+  }
+
+  function bleConnect() {
+    setStatus("Connecting over Bluetooth");
+    setMsg("Connecting over Bluetooth");
+    bleBtn.textContent = "Disconnect";
+    connectBtn.disabled = true;
+    var dev = bleDev, svc;
+    return dev.gatt.connect().then(function (server) {
+      return server.getPrimaryService(BLE_SERVICE);
+    }).then(function (s) {
+      svc = s;
+      return Promise.all([s.getCharacteristic(BLE_FRAME), s.getCharacteristic(BLE_CTL), s.getCharacteristic(BLE_INFO)]);
+    }).then(function (c) {
+      if (dev !== bleDev) return;
+      bleCtl = c[1];
+      bleQ = Promise.resolve(); blePending = 0;
+      fr = { id: -1, count: 0, got: 0, parts: null, done: true };
+      c[0].addEventListener("characteristicvaluechanged", onFrameChunk);
+      c[2].addEventListener("characteristicvaluechanged", function (ev) { onPhoneJson(new TextDecoder().decode(ev.target.value)); });
+      bleOn = true;
+      video.hidden = true; canvas.hidden = false;
+      return c[2].startNotifications().then(function () { return c[0].startNotifications(); }).then(function () {
+        return c[2].readValue().then(function (v) { onPhoneJson(new TextDecoder().decode(v)); }).catch(function () {});
+      }).then(function () {
+        bleRetries = 0;
+        setStatus(controlOff ? "Connected over Bluetooth (view only: turn on Enable control on the phone)" : "Connected over Bluetooth");
+        setMsg(info && info.on === false ? "Phone screen is off or folded" : "Waiting for picture");
+        var id = 0;
+        clearInterval(blePing);
+        blePing = setInterval(function () { if (statsOn) send({ t: "ping", id: ++id, ts: performance.now() }); }, 2000);
+        bleStatAt = performance.now(); bleFrames = 0; bleBytes = 0;
+        startStats();
+      });
+    }).catch(function (e) {
+      if (dev !== bleDev) return;
+      bleFail("Bluetooth connection failed: " + (e && e.message || e));
+    });
+  }
+
+  function onBleGone() {
+    bleCtl = null;
+    clearInterval(blePing);
+    if (!bleWanted) return;
+    if (bleRetries < 3) {
+      bleRetries++;
+      setStatus("Bluetooth link lost. Reconnecting");
+      setTimeout(function () { if (bleWanted && bleDev) bleConnect(); }, 1000);
+    } else {
+      bleFail("Bluetooth link lost");
+    }
+  }
+
+  function bleFail(text) {
+    bleStop();
+    setStatus(text);
+    setMsg(text + "\nKeep the phone close and Mirror Pro started in Bluetooth mode.");
+  }
+
+  function bleStop() {
+    bleWanted = false;
+    clearInterval(blePing); clearInterval(statsTimer);
+    var d = bleDev; bleDev = null; bleCtl = null;
+    if (d) { try { d.removeEventListener("gattserverdisconnected", onBleGone); if (d.gatt.connected) d.gatt.disconnect(); } catch (e) {} }
+    bleOn = false;
+    canvas.hidden = true; video.hidden = false;
+    bleBtn.textContent = "Bluetooth";
+    connectBtn.disabled = false;
+    statsEl.textContent = ""; rtt = null;
+  }
+
+  bleBtn.onclick = function () {
+    if (bleDev) { bleStop(); setStatus("Not connected"); setMsg("Disconnected"); return; }
+    bleStart();
+  };
+
+  // Writes are serialized; queued moves are dropped when the link falls behind.
+  function bleSend(o) {
+    var c = bleCtl;
+    if (!c) return;
+    if (o.t === "move" && blePending > 2) return;
+    var data = new TextEncoder().encode(JSON.stringify(o));
+    blePending++;
+    bleQ = bleQ.then(function () {
+      if (c !== bleCtl) return;
+      var w = c.writeValueWithoutResponse ? c.writeValueWithoutResponse(data) : c.writeValue(data);
+      return w;
+    }).catch(function () {}).then(function () { blePending--; });
+  }
+
+  // Chunk: frameId u16, chunkIdx u16, chunkCount u16 (little endian), then JPEG bytes.
+  function onFrameChunk(ev) {
+    var v = ev.target.value;
+    if (v.byteLength < 6) return;
+    var id = v.getUint16(0, true), idx = v.getUint16(2, true), count = v.getUint16(4, true);
+    if (count === 0 || idx >= count) return;
+    if (id !== fr.id) fr = { id: id, count: count, got: 0, parts: new Array(count), done: false }; // newer frame: drop the unfinished one
+    if (fr.done || fr.count !== count || fr.parts[idx]) return;
+    fr.parts[idx] = new Uint8Array(v.buffer.slice(v.byteOffset + 6, v.byteOffset + v.byteLength));
+    fr.got++;
+    bleBytes += v.byteLength;
+    if (fr.got === fr.count) {
+      var blob = new Blob(fr.parts, { type: "image/jpeg" });
+      fr.done = true; fr.parts = null;
+      showBlob(blob);
+    }
+  }
+
+  function showBlob(blob) {
+    if (decoding) { nextBlob = blob; return; } // keep only the newest
+    decoding = true;
+    createImageBitmap(blob).then(function (bmp) {
+      if (bleOn) {
+        if (canvas.width !== bmp.width || canvas.height !== bmp.height) { canvas.width = bmp.width; canvas.height = bmp.height; }
+        ctx2d = ctx2d || canvas.getContext("2d");
+        ctx2d.drawImage(bmp, 0, 0);
+        bleFrames++;
+        if (msgEl.textContent === "Waiting for picture") setMsg("");
+        if (!info) screen.style.aspectRatio = bmp.width + " / " + bmp.height;
+      }
+      if (bmp.close) bmp.close();
+    }).catch(function () {}).then(function () {
+      decoding = false;
+      if (nextBlob) { var b = nextBlob; nextBlob = null; showBlob(b); }
+    });
+  }
+
+  function bleStats() {
+    var now = performance.now(), dt = (now - bleStatAt) / 1000;
+    if (dt <= 0) return;
+    statsEl.textContent = "rtt " + (rtt == null ? "-" : rtt + " ms") + "  " + (bleFrames / dt).toFixed(1) + " fps  " +
+      Math.round(bleBytes / 1024 / dt) + " KB/s  " + canvas.width + "x" + canvas.height + "  jpeg/ble";
+    bleStatAt = now; bleFrames = 0; bleBytes = 0;
+  }
+
+  if (!navigator.bluetooth) bleBtn.title = BLE_OFF_MSG;
+
   // ---------------- stats ----------------
 
   var statsOn = false;
@@ -294,6 +484,7 @@
   function startStats() {
     clearInterval(statsTimer);
     statsTimer = setInterval(function () {
+      if (bleOn) { bleStats(); return; }
       if (!pc) return;
       pc.getStats().then(function (r) {
         var fps = null, codec = "", w = 0, h = 0, codecs = {}, codecId = null;
@@ -313,18 +504,21 @@
 
   // Normalized 0..1 position inside the visible video picture (object-fit: contain).
   function norm(clientX, clientY) {
-    var r = video.getBoundingClientRect();
-    var vw = video.videoWidth || (info && info.w) || r.width, vh = video.videoHeight || (info && info.h) || r.height;
+    var v = bleOn ? canvas : video;
+    var r = v.getBoundingClientRect();
+    var vw = (bleOn ? (canvas.width > 1 && canvas.width) : video.videoWidth) || (info && info.w) || r.width;
+    var vh = (bleOn ? (canvas.height > 1 && canvas.height) : video.videoHeight) || (info && info.h) || r.height;
     var s = Math.min(r.width / vw, r.height / vh);
     var pw = vw * s, ph = vh * s;
     var ox = r.left + (r.width - pw) / 2, oy = r.top + (r.height - ph) / 2;
     var x = (clientX - ox) / pw, y = (clientY - oy) / ph;
     return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
   }
+  function moveMs() { return bleOn ? MOVE_MS_BLE : MOVE_MS_WIFI; }
   function r4(v) { return Math.round(v * 10000) / 10000; }
 
   var ptr = null; // { id, sx, sy, start, mode: "pending"|"long"|"drag", timer, lastMove }
-  var DRAG_PX = 8, LONG_MS = 500, MOVE_MS = 16;
+  var DRAG_PX = 8, LONG_MS = 500, MOVE_MS_WIFI = 16, MOVE_MS_BLE = 50; // ~20 Hz moves over Bluetooth
 
   screen.addEventListener("pointerdown", function (e) {
     if (e.button !== 0 || ptr) return;
@@ -349,7 +543,7 @@
     if (ptr.mode !== "drag") return;
     var p = norm(e.clientX, e.clientY);
     var now = performance.now();
-    if (now - ptr.lastMove >= MOVE_MS) {
+    if (now - ptr.lastMove >= moveMs()) {
       ptr.lastMove = now; ptr.pendingMove = null;
       send({ t: "move", x: r4(p.x), y: r4(p.y) });
     } else {
@@ -363,7 +557,7 @@
             send({ t: "move", x: r4(cur.pendingMove.x), y: r4(cur.pendingMove.y) });
             cur.pendingMove = null;
           }
-        }, MOVE_MS);
+        }, moveMs());
       }
     }
   });
@@ -385,7 +579,7 @@
   screen.addEventListener("wheel", function (e) {
     e.preventDefault();
     var p = norm(e.clientX, e.clientY);
-    var r = video.getBoundingClientRect();
+    var r = (bleOn ? canvas : video).getBoundingClientRect();
     var d = e.deltaY * (e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? r.height : 1);
     wheelAcc += d / Math.max(1, r.height);
     wheelPos = p;
@@ -423,7 +617,7 @@
     var t = e.target;
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
     if (e.key === "Escape") { e.preventDefault(); send({ t: "key", k: "back" }); return; }
-    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && dc && dc.readyState === "open") {
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && linkOpen()) {
       textEl.focus(); // the character lands in the box
     }
   });

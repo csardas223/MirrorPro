@@ -28,6 +28,15 @@ Settings, Apps, Mirror Pro, then the ⋮ menu (top right), then **Allow restrict
 - "stats" shows round-trip latency, frame rate, resolution and codec.
 - Both devices on the same Wi-Fi works best. Across networks it relies on the public STUN server and the free OpenRelay TURN server, which may be unavailable.
 
+## Bluetooth mode
+
+For networks that block peer-to-peer (school Wi-Fi, VPNs). No network is used at all.
+
+- Phone: pick Bluetooth under Mode, tap Start, allow Nearby devices and screen sharing. While sharing, the phone's Bluetooth name is "MirrorPro-<code>"; the original name is restored on Stop.
+- Chromebook (Chrome): press Bluetooth on the controller page and pick MirrorPro-<code>. Needs Web Bluetooth, which school admins can turn off.
+- The phone is a BLE peripheral (GATT service `8a1f0001-4d50-4f52-9a3c-6d6972726f72`): FRAME `…0002` (notify, JPEG chunks with a 6-byte header: frameId, chunkIdx, chunkCount as little-endian u16), CTL `…0003` (write / write without response, the same JSON control messages as Wi-Fi mode), INFO `…0004` (read/notify, info JSON).
+- Picture is about 360 px on the long side, JPEG, roughly 3 to 8 fps depending on the link.
+
 ## Build
 
 Requirements: JDK 17 and the Android SDK (platform 34, build-tools 34).

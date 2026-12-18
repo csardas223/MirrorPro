@@ -46,12 +46,16 @@ import java.util.concurrent.ScheduledExecutorService
  * the video track alive; browser sessions (PeerConnections) come and go on top of it.
  * All state is touched only on [worker].
  */
-class MirrorService : Service(), PeerJsSignaling.Listener {
+class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
     companion object {
         const val ACTION_START = "com.mirrorpro.app.START"
         const val ACTION_STOP = "com.mirrorpro.app.STOP"
         const val EXTRA_DATA = "data"
+        const val EXTRA_MODE = "mode"
+        const val MODE_WIFI = "wifi"
+        const val MODE_BLE = "ble"
+        private const val BLE_LONG_SIDE = 360
         private const val CHANNEL = "mirror"
         private const val NOTIF_ID = 1
         private const val MAX_LONG_SIDE = 1280
@@ -83,6 +87,11 @@ class MirrorService : Service(), PeerJsSignaling.Listener {
     private var wakeLock: PowerManager.WakeLock? = null
     private var stopping = false
     private var started = false
+    private var bleMode = false
+
+    // Bluetooth mode.
+    private var ble: BleServer? = null
+    private var jpeg: JpegCapture? = null
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) {}
@@ -117,14 +126,18 @@ class MirrorService : Service(), PeerJsSignaling.Listener {
                     @Suppress("DEPRECATION") intent.getParcelableExtra(EXTRA_DATA)
                 }
                 if (data == null || started) return START_NOT_STICKY
+                bleMode = intent.getStringExtra(EXTRA_MODE) == MODE_BLE
                 // Must be in the foreground with type mediaProjection BEFORE getMediaProjection (Android 14).
                 startForeground(NOTIF_ID, buildNotification("Waiting for browser"), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
                 started = true
                 AppState.set(true, "Starting")
                 worker.execute {
                     try {
-                        setupMedia(data)
-                        connectSignaling()
+                        if (bleMode) setupBle(data)
+                        else {
+                            setupMedia(data)
+                            connectSignaling()
+                        }
                     } catch (t: Throwable) {
                         main.post { stopEverything("Could not start: ${t.message}") }
                     }
@@ -172,14 +185,20 @@ class MirrorService : Service(), PeerJsSignaling.Listener {
     }
 
     /** Capture size: real display aspect, long side at most MAX_LONG_SIDE, even numbers. */
-    private fun captureSize(): Pair<Int, Int> {
+    private fun captureSize(longSide: Int = MAX_LONG_SIDE): Pair<Int, Int> {
         val (w, h) = ControlService.displaySize(this)
-        val scale = minOf(1.0, MAX_LONG_SIDE.toDouble() / maxOf(w, h))
+        val scale = minOf(1.0, longSide.toDouble() / maxOf(w, h))
         fun even(v: Double) = maxOf(2, (Math.round(v / 2.0) * 2).toInt())
         return Pair(even(w * scale), even(h * scale))
     }
 
     private fun onDisplayChangedW() {
+        if (bleMode) {
+            val (w, h) = captureSize(BLE_LONG_SIDE)
+            if (w != capW || h != capH) { capW = w; capH = h; jpeg?.resize(w, h) }
+            sendInfo()
+            return
+        }
         if (capture == null) return
         val (w, h) = captureSize()
         if (w != capW || h != capH) {
@@ -188,6 +207,29 @@ class MirrorService : Service(), PeerJsSignaling.Listener {
         }
         sendInfo()
     }
+
+    // ---------------- Bluetooth mode ----------------
+
+    private fun setupBle(data: Intent) {
+        val name = "MirrorPro-" + AppState.code(this)
+        val server = BleServer(applicationContext, name, this)
+        ble = server
+        val (w, h) = captureSize(BLE_LONG_SIDE)
+        capW = w; capH = h
+        val cap = JpegCapture(applicationContext, data, projectionCallback) { server.offerFrame(it) }
+        jpeg = cap
+        server.onQuality = { cap.quality = it }
+        cap.start(w, h)
+        server.start()
+        main.post { getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, main) }
+        AppState.setStatus("Starting Bluetooth")
+    }
+
+    override fun onBleStatus(s: String) { worker.execute { if (started && !stopping) status(s) } }
+    override fun onBleControl(text: String) = onControl(text) { o -> ble?.sendJson(o.toString(), false) }
+    override fun onBleSubscribed() { worker.execute { sendInfo() } }
+    override fun onBleConnected(connected: Boolean) { worker.execute { wake(connected) } }
+    override fun wantFrame() { jpeg?.requestFrame() }
 
     // ---------------- signaling ----------------
 
@@ -285,7 +327,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener {
                         override fun onMessage(buf: DataChannel.Buffer) {
                             val bytes = ByteArray(buf.data.remaining())
                             buf.data.get(bytes)
-                            onControl(ch, String(bytes, Charsets.UTF_8))
+                            onControl(String(bytes, Charsets.UTF_8)) { o -> send(ch, o) }
                         }
                     })
                 }
@@ -376,13 +418,14 @@ class MirrorService : Service(), PeerJsSignaling.Listener {
 
     // ---------------- control channel ----------------
 
-    private fun onControl(ch: DataChannel, text: String) {
+    /** Control messages from either transport (WebRTC data channel or Bluetooth CTL). */
+    private fun onControl(text: String, reply: (JSONObject) -> Unit) {
         val m = try { JSONObject(text) } catch (_: Exception) { return }
         when (m.optString("t")) {
-            "ping" -> send(ch, JSONObject().put("t", "pong").put("id", m.opt("id")).put("ts", m.opt("ts")))
+            "ping" -> reply(JSONObject().put("t", "pong").put("id", m.opt("id")).put("ts", m.opt("ts")))
             else -> {
                 val svc = ControlService.instance
-                if (svc == null) send(ch, JSONObject().put("t", "error").put("m", "control_off"))
+                if (svc == null) reply(JSONObject().put("t", "error").put("m", "control_off"))
                 else svc.handle(m)
             }
         }
@@ -402,7 +445,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener {
             .put("rot", (d?.rotation ?: 0) * 90)
             .put("on", d?.state != Display.STATE_OFF)
             .put("control", ControlService.instance != null)
-        send(dc, o)
+        if (bleMode) ble?.sendJson(o.toString(), true) else send(dc, o)
     }
 
     // ---------------- misc ----------------
@@ -467,6 +510,8 @@ class MirrorService : Service(), PeerJsSignaling.Listener {
             try {
                 remotePeer?.let { signaling?.send("LEAVE", it, null) }
                 closePeer(null)
+                ble?.stop(); ble = null
+                jpeg?.stop(); jpeg = null
                 signaling?.close(); signaling = null
                 capture?.stopCapture(); capture?.dispose(); capture = null
                 track?.dispose(); track = null
