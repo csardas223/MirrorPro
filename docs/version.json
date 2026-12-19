@@ -1,7 +1,7 @@
 {
-  "versionName": "1.0.12",
-  "versionCode": 13,
+  "versionName": "1.0.13",
+  "versionCode": 14,
   "apk": "MirrorPro.apk",
   "url": "https://mirrorpro-gate.mirrorpro-nathan.workers.dev/MirrorPro.apk",
-  "sha256": "708e2a111e24f74a79389141bc7a5f701988c169bf28b95047e79f877c8cfc9e"
+  "sha256": "a06469354610cbba81370d80a766995eb20d22be7da7c64dc94f5c6b0067743a"
 }
