@@ -19,7 +19,8 @@ class SendPlannerTest {
         l: Int = 930, t: Int = 2040, r: Int = 1040, b: Int = 2120,
         clickable: Boolean = true, enabled: Boolean = true, visible: Boolean = true,
         editable: Boolean = false, related: Boolean = false, clickEditable: Boolean = false,
-    ) = SendPlanner.Candidate(index, desc, text, l, t, r, b, clickable, enabled, visible, editable, related, clickEditable)
+        buttonLike: Boolean = true,
+    ) = SendPlanner.Candidate(index, desc, text, l, t, r, b, clickable, enabled, visible, editable, related, clickEditable, buttonLike)
 
     @Test
     fun labelsMatchSendButNotFieldTextOrLongText() {
@@ -36,6 +37,9 @@ class SendPlannerTest {
         assertFalse(SendPlanner.matchesLabel("Send feedback", "", false))
         assertFalse(SendPlanner.matchesLabel("Share", "", false))
         assertFalse(SendPlanner.matchesLabel("", "I will send you the message soon", false))
+        // Long labels (over MAX_LABEL = 40 chars) are not button labels even if they start with Send.
+        assertFalse(SendPlanner.matchesLabel("", "Please send this very long message to someone soon", false))
+        assertFalse(SendPlanner.matchesLabel("Send this very long descriptive accessibility label now", "", false))
     }
 
     @Test
@@ -65,6 +69,20 @@ class SendPlannerTest {
     }
 
     @Test
+    fun buttonLikeSameRowAndDescriptionBeatPlainTextCandidates() {
+        // Same label, same size: a button-role node on the field row beats a plain clickable
+        // View far above the field and a text-only bubble.
+        val realButton = cand(index = 0, desc = "Send", l = 940, t = 2050, r = 1040, b = 2130, buttonLike = true)
+        val plainView = cand(index = 1, desc = "Send", l = 940, t = 1900, r = 1040, b = 1980, buttonLike = false)
+        val textOnly = cand(index = 2, text = "Send", l = 940, t = 2050, r = 1040, b = 2130, buttonLike = false)
+        val best = SendPlanner.pickBest(field, screenW, screenH, listOf(plainView, textOnly, realButton))
+        assertEquals(0, best!!.candidate.index)
+        val plainScore = SendPlanner.rank(field, screenW, screenH, realButton)!!
+        val noButtonScore = SendPlanner.rank(field, screenW, screenH, cand(index = 0, desc = "Send", l = 940, t = 2050, r = 1040, b = 2130, buttonLike = false))!!
+        assertTrue(plainScore > noButtonScore)
+    }
+
+    @Test
     fun routeOrderPutsButtonFirstForMultiLineAndImeFirstForSingleLine() {
         assertEquals(
             listOf(SendPlanner.Route.SEND_BUTTON, SendPlanner.Route.IME_ACTION, SendPlanner.Route.IME_KEY),
@@ -85,11 +103,23 @@ class SendPlannerTest {
     }
 
     @Test
-    fun verificationAcceptsClearedChangedOrGoneFieldOnly() {
-        assertTrue(SendPlanner.verified("hello", "", gone = false))
-        assertTrue(SendPlanner.verified("hello", null, gone = true))
-        assertTrue(SendPlanner.verified("hello", "hello again", gone = false))
-        assertFalse(SendPlanner.verified("hello", "hello", gone = false))
-        assertFalse(SendPlanner.verified("", "", gone = false))
+    fun verificationRequiresSameFieldClearedOrConfirmedRemoved() {
+        // Same field present and now empty (or showing the hint) after having text: success.
+        assertTrue(SendPlanner.verified("hello", "", sameField = true, gone = false))
+        assertTrue(SendPlanner.verified("hello", null, sameField = true, gone = true))
+        // The original field node itself is confirmed removed from the tree: success.
+        assertTrue(SendPlanner.verified("hello", null, sameField = false, gone = true))
+        // Losing focus (focus lookup null is not confirmed removal) is NOT success.
+        assertFalse(SendPlanner.verified("hello", null, sameField = false, gone = false))
+        assertFalse(SendPlanner.verified("hello", "", sameField = false, gone = false))
+        // Non-empty change (newline, autocorrect, wrong key, another field's text): not success.
+        assertFalse(SendPlanner.verified("hello", "hello again", sameField = true, gone = false))
+        assertFalse(SendPlanner.verified("hello", "hello\n", sameField = true, gone = false))
+        assertFalse(SendPlanner.verified("hello", "hello", sameField = true, gone = false))
+        // An empty field before the action proves nothing.
+        assertFalse(SendPlanner.verified("", "", sameField = true, gone = false))
+        assertFalse(SendPlanner.verified("", "", sameField = true, gone = true))
+        assertFalse(SendPlanner.verified(null, "", sameField = true, gone = false))
+        assertFalse(SendPlanner.verified(null, null, sameField = true, gone = true))
     }
 }

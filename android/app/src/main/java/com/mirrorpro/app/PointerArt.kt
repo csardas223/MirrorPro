@@ -59,4 +59,23 @@ object PointerArt {
         canvas.drawPath(path, stroke)
         canvas.restore()
     }
+
+    /**
+     * Draw the Trackpad cursor so the arrow stays visible at the right and bottom screen edges
+     * (audit M11). The hotspot tip stays clamped at (tipX, tipY), but when the arrow body would
+     * extend past the right/bottom edge it is mirrored around the tip so the body extends inward.
+     */
+    fun drawClamped(canvas: Canvas, fill: Paint, stroke: Paint, path: Path, tipX: Float, tipY: Float, scale: Float, displayW: Int, displayH: Int) {
+        val mirror = TrackpadGestureLogic.mirrorForEdge(tipX, tipY, scale, displayW, displayH)
+        canvas.save()
+        canvas.translate(tipX, tipY)
+        if (mirror.flipX || mirror.flipY) {
+            canvas.scale(if (mirror.flipX) -1f else 1f, if (mirror.flipY) -1f else 1f)
+        }
+        canvas.translate(-TIP_X * scale, -TIP_Y * scale)
+        canvas.scale(scale, scale)
+        canvas.drawPath(path, fill)
+        canvas.drawPath(path, stroke)
+        canvas.restore()
+    }
 }

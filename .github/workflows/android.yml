@@ -19,6 +19,8 @@ concurrency:
 
 jobs:
   build:
+    # Only build/publish from main, even for a manual workflow_dispatch on another branch.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,11 +32,40 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Build release APK
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Release signing comes from repository secrets; no keystore or password is in the repo.
+      - name: Write release signing config
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64}" ] || [ -z "${KEYSTORE_PASSWORD}" ] || [ -z "${KEY_PASSWORD}" ]; then
+            echo "::error::Missing release signing secrets KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_PASSWORD"
+            exit 1
+          fi
+          printf '%s' "${KEYSTORE_BASE64}" | base64 --decode > android/release.keystore
+          {
+            echo "storeFile=${GITHUB_WORKSPACE}/android/release.keystore"
+            echo "storePassword=${KEYSTORE_PASSWORD}"
+            echo "keyAlias=${KEY_ALIAS:-mirrorpro}"
+            echo "keyPassword=${KEY_PASSWORD}"
+          } > android/key.properties
+          chmod 600 android/key.properties android/release.keystore
+
+      - name: Run JVM unit tests and build release APK
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon assembleRelease
+          ./gradlew --no-daemon testReleaseUnitTest assembleRelease
+
+      - name: Run page tests
+        run: node --test web/tests/*.test.mjs
 
       - name: Rename APK
         run: cp android/app/build/outputs/apk/release/app-release.apk MirrorPro.apk
@@ -44,7 +75,9 @@ jobs:
           name: MirrorPro
           path: MirrorPro.apk
 
+      # A re-run of an old workflow run must not mark an old release as "latest" again.
       - name: Publish GitHub Release
+        if: ${{ github.run_attempt == 1 }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
@@ -53,31 +86,62 @@ jobs:
           make_latest: true
           files: MirrorPro.apk
 
-      # Host the APK on the site itself (GitHub Pages serves docs/), so the page can
-      # offer a direct "Download APK" button instead of a releases link, and write the
-      # small version.json the app reads for its in-app update check.
+      # Host the APK and version.json on the site (GitHub Pages serves docs/, the Worker reads
+      # them too). The publish step re-syncs docs/ from origin/main each attempt and retries the
+      # push, so two quick pushes cannot race or publish an older version over a newer one.
       - name: Publish APK and version file to the site
         run: |
-          cp MirrorPro.apk docs/MirrorPro.apk
-          python3 - <<'EOF'
-          import json
-          meta = json.load(open("android/app/build/outputs/apk/release/output-metadata.json"))
-          el = meta["elements"][0]
-          v = {
-              "versionName": el["versionName"],
-              "versionCode": int(el["versionCode"]),
-              "apk": "MirrorPro.apk",
-              "url": "https://csardas223.github.io/MirrorPro/MirrorPro.apk",
-          }
-          open("docs/version.json", "w").write(json.dumps(v, indent=2) + "\n")
-          print(open("docs/version.json").read())
-          EOF
+          set -euo pipefail
+          cp MirrorPro.apk /tmp/MirrorPro.apk
+          cp android/app/build/outputs/apk/release/output-metadata.json /tmp/output-metadata.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f docs/MirrorPro.apk docs/version.json
-          if git diff --cached --quiet; then
-            echo "Site APK and version file already up to date"
-          else
+          for attempt in 1 2 3 4 5; do
+            echo "Publish attempt ${attempt}"
+            git fetch origin +refs/heads/main:refs/remotes/origin/main
+            git reset --hard origin/main
+            python3 - <<'EOF'
+          import hashlib, json, sys
+          meta = json.load(open("/tmp/output-metadata.json"))
+          el = meta["elements"][0]
+          new_code = int(el["versionCode"])
+          try:
+              old_code = int(json.load(open("docs/version.json")).get("versionCode", 0))
+          except Exception:
+              old_code = 0
+          if new_code <= old_code:
+              print(f"Feed already has versionCode {old_code}; not publishing older {new_code}")
+              open("/tmp/should_publish", "w").write("0")
+              sys.exit(0)
+          sha = hashlib.sha256(open("/tmp/MirrorPro.apk", "rb").read()).hexdigest()
+          v = {
+              "versionName": el["versionName"],
+              "versionCode": new_code,
+              "apk": "MirrorPro.apk",
+              "url": "https://mirrorpro-gate.mirrorpro-nathan.workers.dev/MirrorPro.apk",
+              "sha256": sha,
+          }
+          open("/tmp/publish-version.json", "w").write(json.dumps(v, indent=2) + "\n")
+          open("/tmp/should_publish", "w").write("1")
+          print(json.dumps(v, indent=2))
+          EOF
+            if [ "$(cat /tmp/should_publish)" != "1" ]; then
+              echo "Site APK and version file are already newer; skipping publish"
+              exit 0
+            fi
+            cp /tmp/MirrorPro.apk docs/MirrorPro.apk
+            cp /tmp/publish-version.json docs/version.json
+            git add -f docs/MirrorPro.apk docs/version.json
+            if git diff --cached --quiet; then
+              echo "Site APK and version file already up to date"
+              exit 0
+            fi
             git commit -m "Update site APK and version [skip ci]"
-            git push origin HEAD:main || (git pull --rebase --autostash origin main && git push origin HEAD:main)
-          fi
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push rejected (another push landed first); retrying on latest main"
+            sleep 2
+          done
+          echo "::error::Could not publish docs after 5 attempts"
+          exit 1

@@ -39,6 +39,7 @@ object SendPlanner {
         val editable: Boolean,
         val relatedToField: Boolean,
         val clickableEditable: Boolean,
+        val buttonLike: Boolean = true,
     )
 
     data class Ranked(val candidate: Candidate, val score: Float)
@@ -84,12 +85,22 @@ object SendPlanner {
         return t.isNotEmpty() && labelMatches(t)
     }
 
-    /** True when the field changed or disappeared after a send action. */
-    fun verified(before: String?, after: String?, gone: Boolean): Boolean {
+    /**
+     * True only when the send action is verified by the text field itself.
+     *
+     * The field must have had text before the action, and afterwards the SAME field
+     * (same sourceNodeId and windowId, passed as [sameField]) must still be present and
+     * show no text (empty or hint). [gone] means the ORIGINAL field node was confirmed
+     * removed from the tree (refresh() returned false) — merely losing focus or getting
+     * null from the focus lookup is not [gone]. A non-empty change (newline inserted,
+     * autocorrect, a different field) is not success: the caller reports not_cleared.
+     */
+    fun verified(before: String?, after: String?, sameField: Boolean, gone: Boolean): Boolean {
+        if (before.isNullOrEmpty()) return false
         if (gone) return true
-        if (after == null) return true
-        if (before == null) return after.isEmpty()
-        return after != before
+        if (!sameField) return false
+        if (after == null) return false
+        return after.isEmpty()
     }
 
     /**
@@ -146,8 +157,10 @@ object SendPlanner {
         else if (label in EXACT) score += 60f
         else score += 40f
         if (descMatch) score += 20f
+        if (c.buttonLike) score += 15f // real button role (Button / MaterialButton / ImageButton)
         if (cx >= field.left) score += 10f // right of the field start
         if (cy >= field.top) score += 5f  // below the field top
+        if (kotlin.math.abs(cy - field.cy) <= fh) score += 10f // same row as the field
         score -= (dist / maxDist) * 30f
         return score
     }

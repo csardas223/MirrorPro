@@ -6,15 +6,22 @@ import kotlin.math.hypot
 /**
  * Pure trackpad logic for the cursor that lives on the phone's own screen.
  *
- * No Android imports: [TrackpadOverlay] feeds touch samples in and draws/injects what comes out,
- * and JVM unit tests drive the same code (drag over the whole screen, equal axis speed, many small
- * samples, clamping over the FULL real display including the bottom navigation bar, tap landing
- * at the cursor position).
+ * No Android imports: [TrackpadOverlay] feeds touch samples in and injects what comes out, and
+ * JVM unit tests drive the same code (cursor movement, clamping over the FULL real display
+ * including the bottom navigation bar, tap landing at the cursor position).
  *
- * The cursor is drawn at the arrow tip. The tip is clamped to the full real display rectangle
- * (0..W-1, 0..H-1, including the navigation bar and cutout area), so it can reach every pixel at
- * the bottom edge and every navigation button. The arrow itself may extend past an edge and is
- * simply clipped by the display there.
+ * Android 14/15 cancels every pending injected gesture as soon as a real finger touches the
+ * screen again. So this engine NEVER asks for an injection while a finger is down:
+ *  - taps are emitted on ACTION_UP;
+ *  - a 0.5 s hold marks HOLD and the long press is emitted on ACTION_UP (after the finger lifts);
+ *  - drags (hold-then-move and tap-then-move) buffer the movement and emit ONE [PadAction.Drag]
+ *    swipe on release;
+ *  - two-finger scrolling buffers the total delta and emits ONE [PadAction.Scroll] after ALL
+ *    fingers are up (a quick two-finger tap emits a long press on ACTION_UP).
+ *
+ * The cursor tip is clamped to the full real display rectangle (0..W-1, 0..H-1, including the
+ * navigation bar and cutout area), so it can reach every pixel at the bottom edge and every
+ * navigation button.
  */
 class TrackpadCursor {
     var displayW = 1f
@@ -85,13 +92,16 @@ class TrackpadCursor {
     }
 }
 
-/** A phone-side gesture the overlay has to perform at the cursor position. */
+/**
+ * A phone-side gesture the overlay performs AFTER the real finger(s) have lifted.
+ * Nothing in this list may be injected while a finger is still down (Android 14/15 cancels it).
+ */
 sealed class PadAction {
     data class Tap(val x: Float, val y: Float) : PadAction()
     data class LongPress(val x: Float, val y: Float) : PadAction()
-    data class DragDown(val x: Float, val y: Float) : PadAction()
-    data class DragMove(val x: Float, val y: Float) : PadAction()
-    data class DragUp(val x: Float, val y: Float) : PadAction()
+    /** Buffered drag from where it started (x1,y1) to where it was released (x2,y2). */
+    data class Drag(val x1: Float, val y1: Float, val x2: Float, val y2: Float, val durationMs: Long) : PadAction()
+    /** Buffered total two-finger scroll delta; overlay turns it into one safe swipe after lift. */
     data class Scroll(val x: Float, val y: Float, val dyPx: Float) : PadAction()
 }
 
@@ -99,18 +109,19 @@ sealed class PadAction {
  * Trackpad gestures on the whole phone screen:
  *  - one finger down and moved: the cursor glides with the finger (every sample, no dead zone);
  *    the app under the cursor is not touched.
- *  - quick single tap: tap the phone at the cursor position (not at the finger).
- *  - hold still about 0.5 s: long press at the cursor. Moving the finger after the hold turns it
- *    into a drag at the cursor.
- *  - tap, then touch again quickly and move: drag at the cursor.
- *  - two fingers: move them up/down to scroll the app at the cursor; a quick two-finger tap is a
- *    long press at the cursor.
+ *  - quick single tap: after lift, tap the phone at the cursor position (not at the finger).
+ *  - hold still about 0.5 s: after lift, long press at the cursor. Moving the finger after the
+ *    hold turns it into a buffered drag at the cursor.
+ *  - tap, then touch again quickly and move: buffered drag at the cursor.
+ *  - two fingers: move them up/down to scroll the app at the cursor; the total delta is buffered
+ *    and sent as one swipe after both fingers lift. A quick still two-finger tap is a long press
+ *    after lift.
  */
 class TrackpadEngine(
     val cursor: TrackpadCursor = TrackpadCursor(),
     var slopPx: Float = 24f,
     var holdMs: Long = 500L,
-    var doubleTapMs: Long = 300L,
+    var doubleTapMs: Long = 250L,
     var scrollStepPx: Float = 48f,
 ) {
     enum class State { IDLE, PENDING, MOVE, HOLD, DRAG, SCROLL, IGNORE }
@@ -134,9 +145,16 @@ class TrackpadEngine(
     private var twoMoved = false
     private var twoDownAt = 0L
     private var twoTapPending = false
+    private var dragStartX = 0f
+    private var dragStartY = 0f
+    /** Time of the last emitted LongPress; suppresses a quick two-finger tap right after it. */
+    private var longPressAt = Long.MIN_VALUE
 
     /** True while a single finger has moved past the tap slop (a cursor drag, not a tap). */
     val movedPastSlop: Boolean get() = state == State.MOVE || state == State.HOLD || state == State.DRAG
+
+    /** True while the one-finger cursor is active (useful for tests/overlay). */
+    val dragging: Boolean get() = state == State.DRAG
 
     fun onDown(x: Float, y: Float, t: Long) {
         downX = x
@@ -146,6 +164,8 @@ class TrackpadEngine(
         downTime = t
         pendingDrag = lastTapUp != Long.MIN_VALUE && t - lastTapUp in 1..doubleTapMs
         twoTapPending = false
+        twoAcc = 0f
+        twoMoved = false
         state = State.PENDING
     }
 
@@ -159,13 +179,12 @@ class TrackpadEngine(
             State.PENDING -> {
                 val dist = hypot((x - downX).toDouble(), (y - downY).toDouble()).toFloat()
                 if (dist > slopPx && pendingDrag) {
-                    // Tap then quick second touch and move: start dragging at the cursor.
-                    val out = ArrayList<PadAction>(2)
-                    out.add(PadAction.DragDown(cursor.x, cursor.y))
+                    // Tap then quick second touch and move: start a buffered drag at the cursor.
+                    dragStartX = cursor.x
+                    dragStartY = cursor.y
                     cursor.moveBy(dx, dy)
                     state = State.DRAG
-                    out.add(PadAction.DragMove(cursor.x, cursor.y))
-                    return out
+                    return emptyList()
                 }
                 if (dist > slopPx) state = State.MOVE
                 cursor.moveBy(dx, dy)
@@ -178,75 +197,99 @@ class TrackpadEngine(
             State.HOLD -> {
                 val dist = hypot((x - downX).toDouble(), (y - downY).toDouble()).toFloat()
                 if (dist > slopPx) {
-                    // Hold then move: the long press becomes a drag at the cursor.
-                    val out = ArrayList<PadAction>(2)
-                    out.add(PadAction.DragDown(cursor.x, cursor.y))
+                    // Hold then move: the hold becomes a buffered drag at the cursor.
+                    dragStartX = cursor.x
+                    dragStartY = cursor.y
                     cursor.moveBy(dx, dy)
                     state = State.DRAG
-                    out.add(PadAction.DragMove(cursor.x, cursor.y))
-                    return out
+                    return emptyList()
                 }
                 cursor.moveBy(dx, dy)
                 return emptyList()
             }
             State.DRAG -> {
+                // Buffer the drag path; nothing is injected until the finger lifts.
                 cursor.moveBy(dx, dy)
-                return listOf(PadAction.DragMove(cursor.x, cursor.y))
+                return emptyList()
             }
             else -> return emptyList()
         }
     }
 
-    /** Hold timer (about holdMs after down) while the finger stayed inside the slop. */
+    /**
+     * Hold timer fired (about holdMs after down) while the finger stayed inside the slop.
+     * No gesture is injected while the finger is down: this only moves PENDING -> HOLD and the
+     * long press is emitted on ACTION_UP. (A second finger still turns it into a scroll.)
+     */
     fun onHold(): List<PadAction> {
         if (state != State.PENDING) return emptyList()
         state = State.HOLD
-        return listOf(PadAction.LongPress(cursor.x, cursor.y))
+        return emptyList()
     }
 
     fun onUp(x: Float, y: Float, t: Long): List<PadAction> {
         val s = state
         state = State.IDLE
-        val out = ArrayList<PadAction>(2)
+        val out = ArrayList<PadAction>(1)
         when (s) {
             State.PENDING -> {
                 if (t - downTime >= holdMs) {
                     out.add(PadAction.LongPress(cursor.x, cursor.y))
+                    longPressAt = t
+                    lastTapUp = Long.MIN_VALUE
                 } else {
                     out.add(PadAction.Tap(cursor.x, cursor.y))
                     lastTapUp = t
                 }
             }
-            State.HOLD -> lastTapUp = Long.MIN_VALUE // the long press was already sent on hold
-            State.DRAG -> out.add(PadAction.DragUp(cursor.x, cursor.y))
-            State.SCROLL, State.IGNORE -> {
-                if (twoAcc != 0f) {
-                    out.add(PadAction.Scroll(cursor.x, cursor.y, twoAcc))
-                    twoAcc = 0f
-                }
-                if (twoTapPending) out.add(PadAction.LongPress(cursor.x, cursor.y))
+            State.HOLD -> {
+                // Held still for holdMs and lifted: long press now (after the finger is up).
+                out.add(PadAction.LongPress(cursor.x, cursor.y))
+                longPressAt = t
+                lastTapUp = Long.MIN_VALUE
             }
+            State.DRAG -> {
+                val dist = hypot((cursor.x - dragStartX).toDouble(), (cursor.y - dragStartY).toDouble()).toFloat()
+                val duration = TrackpadGestureLogic.dragDuration(dist)
+                out.add(PadAction.Drag(dragStartX, dragStartY, cursor.x, cursor.y, duration))
+                lastTapUp = Long.MIN_VALUE
+            }
+            State.SCROLL, State.IGNORE -> {
+                val wantsScroll = abs(twoAcc) >= TrackpadGestureLogic.MIN_SCROLL_DELTA_PX
+                if (wantsScroll) {
+                    out.add(PadAction.Scroll(cursor.x, cursor.y, twoAcc))
+                } else if (twoTapPending && (longPressAt == Long.MIN_VALUE || t - longPressAt > doubleTapMs)) {
+                    // Low: never emit a second long press from a quick two-finger tap right after
+                    // a long press was already sent.
+                    out.add(PadAction.LongPress(cursor.x, cursor.y))
+                    longPressAt = t
+                    lastTapUp = Long.MIN_VALUE
+                }
+            }
+            State.MOVE -> lastTapUp = Long.MIN_VALUE
             else -> {}
         }
         pendingDrag = false
         twoTapPending = false
+        twoAcc = 0f
+        twoMoved = false
         return out
     }
 
+    /** ACTION_CANCEL: throw away buffered drag/scroll/long press; never inject a stray gesture. */
     fun onCancel(): List<PadAction> {
-        val out = ArrayList<PadAction>(1)
-        if (state == State.DRAG) out.add(PadAction.DragUp(cursor.x, cursor.y))
         state = State.IDLE
         pendingDrag = false
         twoTapPending = false
         twoAcc = 0f
-        return out
+        twoMoved = false
+        longPressAt = Long.MIN_VALUE
+        return emptyList()
     }
 
     /** Second finger down: scroll mode. While a phone drag is active, the second finger is ignored. */
     fun onSecondDown(avgX: Float, avgY: Float, firstX: Float, firstY: Float, t: Long): List<PadAction> {
-        if (state == State.DRAG) return emptyList()
-        val out = ArrayList<PadAction>(1)
+        if (state == State.DRAG || state == State.IGNORE) return emptyList()
         state = State.SCROLL
         twoDownAt = t
         twoStartX = avgX
@@ -257,38 +300,42 @@ class TrackpadEngine(
         twoAcc = 0f
         twoMoved = false
         twoTapPending = false
-        return out
+        return emptyList()
     }
 
-    /** Average point of the two fingers while scrolling. [firstX]/[firstY] are finger 0. */
+    /** Average point of the two fingers while scrolling. Deltas are buffered; no action yet. */
     fun onTwoFingerMove(avgX: Float, avgY: Float, firstX: Float, firstY: Float, t: Long): List<PadAction> {
         if (state != State.SCROLL) return emptyList()
         val dy = avgY - twoLastY
         twoLastY = avgY
-        // Audit fix: compare the first finger with its own down position (not the midpoint with
-        // the first finger's down position, which missed movement when both fingers moved).
+        // Compare the first finger with its own down position (not the midpoint with the
+        // first finger's down position, which missed movement when both fingers moved).
         if (hypot((firstX - twoFirstDownX).toDouble(), (firstY - twoFirstDownY).toDouble()).toFloat() > slopPx) twoMoved = true
         twoAcc += dy
-        if (abs(twoAcc) >= scrollStepPx) {
-            val a = PadAction.Scroll(cursor.x, cursor.y, twoAcc)
-            twoAcc = 0f
-            twoMoved = true
-            return listOf(a)
+        return emptyList()
+    }
+
+    /**
+     * One of the two fingers lifted; the other stays down (ignored) until all fingers are up.
+     * Nothing is emitted here: the buffered scroll or two-finger long press fires on ACTION_UP.
+     */
+    fun onPointerUp(t: Long): List<PadAction> {
+        if (state == State.SCROLL) {
+            // Audit M1: whenever a scroll will be emitted, it is not also a two-finger tap.
+            if (abs(twoAcc) >= TrackpadGestureLogic.MIN_SCROLL_DELTA_PX) twoMoved = true
+            twoTapPending = !twoMoved && t - twoDownAt < 400L
+            state = State.IGNORE
         }
         return emptyList()
     }
 
-    /** One of the two fingers lifted; the other stays down (ignored) until all fingers are up. */
-    fun onPointerUp(t: Long): List<PadAction> {
-        val out = ArrayList<PadAction>(1)
-        if (state == State.SCROLL) {
-            if (twoAcc != 0f) {
-                out.add(PadAction.Scroll(cursor.x, cursor.y, twoAcc))
-                twoAcc = 0f
-            }
-            twoTapPending = !twoMoved && t - twoDownAt < 400L
-            state = State.IGNORE
-        }
-        return out
+    /**
+     * Resync the single-finger reference point without moving the cursor. Called when a second
+     * finger touches or lifts during a buffered drag, so the remaining finger never makes the
+     * cursor jump (audit M3).
+     */
+    fun resyncPointer(x: Float, y: Float) {
+        lastX = x
+        lastY = y
     }
 }

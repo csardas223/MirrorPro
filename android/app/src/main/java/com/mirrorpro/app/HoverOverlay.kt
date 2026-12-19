@@ -29,6 +29,7 @@ class HoverOverlay(private val svc: AccessibilityService) {
     private var view: PointerView? = null
     private var params: WindowManager.LayoutParams? = null
     private var failed = false
+    private var failedAt = 0L
     private var size: Pair<Int, Int>? = null
     private val density = svc.resources.displayMetrics.density
     private val scale = 26f * density / 22f
@@ -42,14 +43,23 @@ class HoverOverlay(private val svc: AccessibilityService) {
         return s
     }
 
-    /** Configuration change (rotation, fold): read the display size again on the next show. */
+    /**
+     * Configuration change (rotation, fold): read the display size again on the next show and
+     * clear a transient window failure so the hover pointer can come back.
+     */
     fun refreshSize() {
         size = null
+        failed = false
+        failedAt = 0L
     }
 
     /** Show the pointer at normalized (nx, ny). Call on the main thread. */
     fun show(nx: Float, ny: Float) {
-        if (failed) return
+        if (failed) {
+            // Retry after a short cool-down instead of staying disabled for the whole session.
+            if (android.os.SystemClock.uptimeMillis() - failedAt < 1500L) return
+            failed = false
+        }
         try {
             val v = view ?: add()
             val (w, h) = displaySize()
@@ -60,12 +70,14 @@ class HoverOverlay(private val svc: AccessibilityService) {
                 wm?.updateViewLayout(v, p)
             }
             // Clamp the tip to the FULL real display (navigation bar and cutout included).
-            val px = (nx * w).coerceIn(0f, (w - 1).toFloat())
-            val py = (ny * h).coerceIn(0f, (h - 1).toFloat())
+            // Use the same (w - 1)/(h - 1) mapping as ControlService.px so hover matches taps.
+            val px = (nx * (w - 1)).coerceIn(0f, (w - 1).toFloat())
+            val py = (ny * (h - 1)).coerceIn(0f, (h - 1).toFloat())
             v.place(px, py)
             if (v.visibility != View.VISIBLE) v.visibility = View.VISIBLE
         } catch (_: Throwable) {
             failed = true
+            failedAt = android.os.SystemClock.uptimeMillis()
         }
     }
 

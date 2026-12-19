@@ -15,12 +15,17 @@ import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelUuid
 import android.os.SystemClock
+import android.util.Log
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import java.util.UUID
@@ -64,13 +69,27 @@ class BleServer(
         private const val SENT_TIMEOUT_MS = 1500L
         private const val OD_WINDOW = 4          // overdrive: notifications allowed in flight at once
         private const val PREFS = "mirrorpro"
+        // Chunked text envelope from the page (long text/clipboard/send over BLE).
+        private const val MAX_TEXT_XFERS = 16
+        private const val MAX_TEXT_PARTS = 2048
+        private const val MAX_TEXT_CHARS = 65536
+        // Long phone -> browser replies (clipboard, long file names) are chunked over INFO.
+        private const val MAX_REPLY_PARTS = 4096
+        private const val MAX_REPLY_CHARS = 1024 * 1024
+        private const val MAX_MSG_QUEUE = 4096
+        private const val HARD_MSG_QUEUE = 16384
+        /** Minimum ATT MTU the browser accepts for Bluetooth mode (page enforces the same). */
+        const val MIN_BLE_MTU = 96
+        // Android prepared/long writes: bounded so a peer cannot exhaust memory.
+        private const val MAX_PREPARED_BYTES = 256 * 1024
+        private const val PREPARED_TTL_MS = 10_000L
     }
 
     private val thread = HandlerThread("MirrorProBle").apply { start() }
     val handler = Handler(thread.looper)
 
-    private val manager = ctx.getSystemService(BluetoothManager::class.java)
-    private val adapter: BluetoothAdapter? = manager?.adapter
+    private val manager = try { ctx.getSystemService(BluetoothManager::class.java) } catch (_: Throwable) { null }
+    private val adapter: BluetoothAdapter? = try { manager?.adapter } catch (_: Throwable) { null }
     private var server: BluetoothGattServer? = null
     private var advertiser: BluetoothLeAdvertiser? = null
     private var advertising = false
@@ -83,15 +102,41 @@ class BleServer(
     private var infoSubscribed = false
     private var infoValue = ByteArray(0)
     private val prepared = HashMap<String, ByteArrayOutputStream>()
+    private val preparedAt = HashMap<String, Long>()
+    private var replyGen = 0
+
+    // Bluetooth adapter on/off and advertising/GATT retry state.
+    private var wantRunning = false
+    private val receiverRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var gattRetryAt = 0L
+    private var advRetryAt = 0L
+    private var advTrying = false
+    private var advTryingAt = 0L
+    private var advRetries = 0
+    private var btOffReported = false
+
+    /** One in-progress chunked text transfer from the browser (text_part ... text_end). */
+    private class TextXfer(val typ: String, val id: String, val n: Int) {
+        val parts = arrayOfNulls<String>(n)
+        var got = 0
+        var chars = 0
+    }
+    private val textXfers = HashMap<String, TextXfer>()
 
     private data class Msg(val b: ByteArray, val info: Boolean, val droppable: Boolean)
+    private data class InFlight(val isMsg: Boolean, val data: ByteArray, val info: Boolean, val droppable: Boolean, val at: Long)
 
     // Sending.
-    private val msgQueue = ArrayDeque<Msg>()          // INFO notifications, sent before frame chunks
-    private val inFlightIsMsg = ArrayDeque<Boolean>()  // per in-flight notification: true = INFO/JSON
+    private val msgQueue = ArrayDeque<Msg>()          // INFO/reply notifications, sent before frame chunks
+    private val inFlight = ArrayDeque<InFlight>()      // notifications accepted by the stack, awaiting callback
     private var chunks: ArrayDeque<ByteArray>? = null  // remaining chunks of the frame in flight
     private var inFlightCount = 0
     private var inFlightAt = 0L
+    /** Late onNotificationSent callbacks for notifications the watchdog already requeued. */
+    private var staleCallbacks = 0
+    private var staleAt = 0L
+    private var busyCount = 0
+    private var busyUntil = 0L
     private var frameId = 0
     private var frameStartedAt = 0L
     private var pendingJpeg: ByteArray? = null         // newest encoded frame waiting to be sent
@@ -124,6 +169,7 @@ class BleServer(
         minFrameMs = 1000L / fps.coerceIn(1, 30)
         auto = autoAdjust
         overdrive = overdriveOn
+        busyCount = 0; busyUntil = 0L
         fpsWindowStart = 0L; fpsCount = 0
         // Overdrive re-asserts the 2M PHY (the fastest BLE radio mode) on the active link.
         device?.let { dev ->
@@ -139,38 +185,141 @@ class BleServer(
     // ---------------- lifecycle ----------------
 
     fun start() = handler.post {
-        val a = adapter
-        if (a == null || !a.isEnabled) { events.onBleStatus("Bluetooth is off. Turn it on and press Start again"); return@post }
-        setAdapterName(a)
-        val s = manager.openGattServer(ctx, callback)
-        if (s == null) { events.onBleStatus("Could not open the Bluetooth server"); return@post }
-        server = s
-        val svc = BluetoothGattService(SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
-        frameChar = BluetoothGattCharacteristic(
-            FRAME, BluetoothGattCharacteristic.PROPERTY_NOTIFY, BluetoothGattCharacteristic.PERMISSION_READ
-        ).apply { addDescriptor(cccd()) }
-        val ctl = BluetoothGattCharacteristic(
-            CTL,
-            BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
-            BluetoothGattCharacteristic.PERMISSION_WRITE,
-        )
-        infoChar = BluetoothGattCharacteristic(
-            INFO,
-            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-            BluetoothGattCharacteristic.PERMISSION_READ,
-        ).apply { addDescriptor(cccd()) }
-        val bulk = BluetoothGattCharacteristic(
-            BULK,
-            BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
-            BluetoothGattCharacteristic.PERMISSION_WRITE,
-        )
-        svc.addCharacteristic(frameChar)
-        svc.addCharacteristic(ctl)
-        svc.addCharacteristic(infoChar)
-        svc.addCharacteristic(bulk)
-        if (!s.addService(svc)) events.onBleStatus("Could not add the Bluetooth service")
-        // Advertising starts in onServiceAdded.
+        wantRunning = true
+        closed = false
+        registerBtReceiver()
+        handler.removeCallbacks(tick)
         handler.postDelayed(tick, 250)
+        startServer()
+    }
+
+    /** Open the GATT server and add the service. Safe to call again after a Bluetooth toggle. */
+    private fun startServer() {
+        if (!wantRunning || closed) return
+        try {
+            val m = manager
+            if (m == null) {
+                events.onBleStatus("Bluetooth is not available on this phone")
+                gattRetryAt = SystemClock.uptimeMillis() + 5000L
+                return
+            }
+            val a = adapter
+            if (a == null) {
+                gattRetryAt = SystemClock.uptimeMillis() + 5000L
+                return
+            }
+            var enabled = false
+            try { enabled = a.isEnabled } catch (_: Throwable) {}
+            if (!enabled) {
+                if (!btOffReported) {
+                    btOffReported = true
+                    events.onBleStatus("Bluetooth is off. Turn it on to use Bluetooth mode")
+                }
+                gattRetryAt = SystemClock.uptimeMillis() + 5000L
+                return
+            }
+            btOffReported = false
+            // Close any stale server first (Bluetooth toggled off/on, or an earlier addService failed).
+            try { server?.close() } catch (_: Throwable) {}
+            server = null
+            try { advertiser?.stopAdvertising(advCallback) } catch (_: Throwable) {}
+            advertising = false
+            advTrying = false
+            setAdapterName(a)
+            val s = try { m.openGattServer(ctx, callback) } catch (_: Throwable) { null }
+            if (s == null) {
+                events.onBleStatus("Could not open the Bluetooth server")
+                gattRetryAt = SystemClock.uptimeMillis() + 5000L
+                return
+            }
+            server = s
+            val svc = BluetoothGattService(SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+            frameChar = BluetoothGattCharacteristic(
+                FRAME, BluetoothGattCharacteristic.PROPERTY_NOTIFY, BluetoothGattCharacteristic.PERMISSION_READ
+            ).apply { addDescriptor(cccd()) }
+            val ctl = BluetoothGattCharacteristic(
+                CTL,
+                BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+                BluetoothGattCharacteristic.PERMISSION_WRITE,
+            )
+            infoChar = BluetoothGattCharacteristic(
+                INFO,
+                BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                BluetoothGattCharacteristic.PERMISSION_READ,
+            ).apply { addDescriptor(cccd()) }
+            val bulk = BluetoothGattCharacteristic(
+                BULK,
+                BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+                BluetoothGattCharacteristic.PERMISSION_WRITE,
+            )
+            svc.addCharacteristic(frameChar)
+            svc.addCharacteristic(ctl)
+            svc.addCharacteristic(infoChar)
+            svc.addCharacteristic(bulk)
+            if (!s.addService(svc)) {
+                events.onBleStatus("Could not add the Bluetooth service")
+                try { s.close() } catch (_: Throwable) {}
+                server = null
+                gattRetryAt = SystemClock.uptimeMillis() + 5000L
+            }
+            // Advertising starts in onServiceAdded.
+        } catch (t: Throwable) {
+            events.onBleStatus("Could not start Bluetooth: ${t.message ?: "error"}")
+            gattRetryAt = SystemClock.uptimeMillis() + 5000L
+        }
+    }
+
+    private val btReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            handler.post {
+                if (!wantRunning || closed) return@post
+                when (state) {
+                    BluetoothAdapter.STATE_ON -> {
+                        btOffReported = false
+                        gattRetryAt = 0L; advRetryAt = 0L; advTrying = false
+                        events.onBleStatus("Bluetooth is on. Starting Bluetooth mode")
+                        startServer()
+                    }
+                    BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                        closeGattForOff()
+                        btOffReported = true
+                        events.onBleStatus("Bluetooth is off. Turn it on to use Bluetooth mode")
+                        gattRetryAt = SystemClock.uptimeMillis() + 5000L
+                    }
+                }
+            }
+        }
+    }
+
+    private fun registerBtReceiver() {
+        if (receiverRegistered.get()) return
+        try {
+            val f = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            if (Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(btReceiver, f, Context.RECEIVER_NOT_EXPORTED)
+            else ctx.registerReceiver(btReceiver, f)
+            receiverRegistered.set(true)
+        } catch (_: Throwable) {}
+    }
+
+    private fun unregisterBtReceiver() {
+        if (!receiverRegistered.compareAndSet(true, false)) return
+        try { ctx.unregisterReceiver(btReceiver) } catch (_: Throwable) {}
+    }
+
+    /** Bluetooth is going off: tear down the GATT server and tell the app the central is gone. */
+    private fun closeGattForOff() {
+        val hadDevice = device != null
+        try { if (advertising) advertiser?.stopAdvertising(advCallback) } catch (_: Throwable) {}
+        advertising = false; advTrying = false
+        try { device?.let { server?.cancelConnection(it) } } catch (_: Throwable) {}
+        try { server?.close() } catch (_: Throwable) {}
+        server = null
+        device = null
+        frameSubscribed = false; infoSubscribed = false
+        resetSend()
+        if (hadDevice) events.onBleConnected(false)
     }
 
     private fun cccd() = BluetoothGattDescriptor(
@@ -194,9 +343,15 @@ class BleServer(
     }
 
     private fun startAdvertising() {
+        if (!wantRunning || closed || device != null) return
         val a = adapter ?: return
-        val adv = a.bluetoothLeAdvertiser
-        if (adv == null) { events.onBleStatus("This phone can't advertise over Bluetooth"); return }
+        val adv = try { a.bluetoothLeAdvertiser } catch (_: Throwable) { null }
+        if (adv == null) {
+            advTrying = false
+            advRetryAt = SystemClock.uptimeMillis() + 10_000L
+            events.onBleStatus("This phone can't advertise over Bluetooth")
+            return
+        }
         advertiser = adv
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
@@ -207,9 +362,13 @@ class BleServer(
         // 31-byte legacy packets: flags + 128-bit UUID in the advert, the name in the scan response.
         val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE)).setIncludeDeviceName(false).build()
         val scan = AdvertiseData.Builder().setIncludeDeviceName(true).build()
+        advTrying = true
+        advTryingAt = SystemClock.uptimeMillis()
         try {
             adv.startAdvertising(settings, data, scan, advCallback)
         } catch (t: Throwable) {
+            advTrying = false
+            advRetryAt = SystemClock.uptimeMillis() + 2000L
             events.onBleStatus("Bluetooth advertising failed: ${t.message}")
         }
     }
@@ -217,12 +376,16 @@ class BleServer(
     private val advCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
             handler.post {
+                advTrying = false
                 advertising = true
-                if (device == null) events.onBleStatus("Bluetooth ready. In Chrome press Bluetooth and pick $name")
+                advRetries = 0
+                advRetryAt = 0L
+                if (device == null && wantRunning && !closed) events.onBleStatus("Bluetooth ready. In Chrome press Bluetooth and pick $name")
             }
         }
         override fun onStartFailure(errorCode: Int) {
             handler.post {
+                advTrying = false
                 val why = when (errorCode) {
                     ADVERTISE_FAILED_DATA_TOO_LARGE -> "data too large"
                     ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "too many advertisers"
@@ -230,28 +393,49 @@ class BleServer(
                     ADVERTISE_FAILED_FEATURE_UNSUPPORTED -> "not supported"
                     else -> "error $errorCode"
                 }
-                if (errorCode == ADVERTISE_FAILED_ALREADY_STARTED) advertising = true
-                else events.onBleStatus("Bluetooth advertising failed ($why)")
+                if (errorCode == ADVERTISE_FAILED_ALREADY_STARTED) {
+                    advertising = true
+                    advRetryAt = 0L
+                } else {
+                    advertising = false
+                    advRetries++
+                    val delay = minOf(10_000L, 1000L shl minOf(advRetries, 4))
+                    advRetryAt = SystemClock.uptimeMillis() + delay
+                    events.onBleStatus("Bluetooth advertising failed ($why); retrying")
+                }
             }
         }
     }
 
     fun stop() {
         val done = java.util.concurrent.CountDownLatch(1)
-        handler.post {
-            closed = true
-            handler.removeCallbacks(tick)
-            try { if (advertising) advertiser?.stopAdvertising(advCallback) } catch (_: Throwable) {}
-            advertising = false
-            try { device?.let { server?.cancelConnection(it) } } catch (_: Throwable) {}
-            try { server?.close() } catch (_: Throwable) {}
-            server = null
-            device = null
-            restoreName(ctx)
-            done.countDown()
-        }
-        done.await(2, java.util.concurrent.TimeUnit.SECONDS)
-        thread.quitSafely()
+        var posted = false
+        try {
+            posted = handler.post {
+                try {
+                    wantRunning = false
+                    closed = true
+                    unregisterBtReceiver()
+                    handler.removeCallbacks(tick)
+                    handler.removeCallbacks(pumpLater)
+                    try { if (advertising) advertiser?.stopAdvertising(advCallback) } catch (_: Throwable) {}
+                    advertising = false; advTrying = false
+                    try { device?.let { server?.cancelConnection(it) } } catch (_: Throwable) {}
+                    try { server?.close() } catch (_: Throwable) {}
+                    server = null
+                    device = null
+                    resetSend()
+                    textXfers.clear()
+                    restoreName(ctx)
+                } catch (_: Throwable) {
+                } finally {
+                    done.countDown()
+                }
+            }
+        } catch (_: Throwable) { posted = false }
+        if (posted) { try { done.await(2, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) {} }
+        if (!posted) unregisterBtReceiver()
+        try { thread.quitSafely() } catch (_: Throwable) {}
     }
 
     // ---------------- GATT callbacks ----------------
@@ -259,8 +443,15 @@ class BleServer(
     private val callback = object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
             handler.post {
-                if (status == BluetoothGatt.GATT_SUCCESS) startAdvertising()
-                else events.onBleStatus("Could not add the Bluetooth service ($status)")
+                if (!wantRunning || closed) return@post
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    startAdvertising()
+                } else {
+                    events.onBleStatus("Could not add the Bluetooth service ($status); retrying")
+                    try { server?.close() } catch (_: Throwable) {}
+                    server = null
+                    gattRetryAt = SystemClock.uptimeMillis() + 3000L
+                }
             }
         }
 
@@ -335,20 +526,41 @@ class BleServer(
                     return@post
                 }
                 if (preparedWrite) {
-                    prepared.getOrPut(dev.address) { ByteArrayOutputStream() }.write(v)
+                    val key = dev.address
+                    var buf = prepared[key]
+                    if (buf == null) {
+                        if (offset != 0) {
+                            if (responseNeeded) s.sendResponse(dev, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
+                            return@post
+                        }
+                        buf = ByteArrayOutputStream()
+                        prepared[key] = buf
+                    }
+                    // Prepared/long writes arrive in offset order. Reject gaps/overflow and cap memory.
+                    if (offset != buf.size() || buf.size() + v.size > MAX_PREPARED_BYTES) {
+                        prepared.remove(key); preparedAt.remove(key)
+                        if (responseNeeded) s.sendResponse(dev, requestId, BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH, offset, null)
+                        return@post
+                    }
+                    buf.write(v)
+                    preparedAt[key] = SystemClock.uptimeMillis()
                     if (responseNeeded) s.sendResponse(dev, requestId, BluetoothGatt.GATT_SUCCESS, offset, v)
                     return@post
                 }
                 if (responseNeeded) s.sendResponse(dev, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
-                events.onBleControl(String(v, Charsets.UTF_8))
+                handleIncoming(dev, String(v, Charsets.UTF_8))
             }
         }
 
         override fun onExecuteWrite(dev: BluetoothDevice, requestId: Int, execute: Boolean) {
             handler.post {
                 val buf = prepared.remove(dev.address)
+                preparedAt.remove(dev.address)
                 server?.sendResponse(dev, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
-                if (execute && buf != null) events.onBleControl(String(buf.toByteArray(), Charsets.UTF_8))
+                if (execute && buf != null) {
+                    val bytes = buf.toByteArray()
+                    if (bytes.isNotEmpty() && bytes.size <= MAX_PREPARED_BYTES) handleIncoming(dev, String(bytes, Charsets.UTF_8))
+                }
             }
         }
 
@@ -391,17 +603,110 @@ class BleServer(
 
         override fun onNotificationSent(dev: BluetoothDevice, status: Int) {
             handler.post {
+                // Ignore late callbacks from an old central; they must not corrupt this session.
+                if (dev != device) return@post
+                val now = SystemClock.uptimeMillis()
+                // M10: a callback for a notification the watchdog already requeued must not
+                // pop the next in-flight entry. Ignore it while the stale window is open.
+                if (staleCallbacks > 0) {
+                    if (now - staleAt < SENT_TIMEOUT_MS * 2) {
+                        staleCallbacks--
+                        return@post
+                    }
+                    staleCallbacks = 0
+                }
                 if (inFlightCount > 0) inFlightCount--
-                val wasMsg = if (inFlightIsMsg.isNotEmpty()) inFlightIsMsg.removeFirst() else false
+                val item = if (inFlight.isNotEmpty()) inFlight.removeFirst() else null
                 if (status != BluetoothGatt.GATT_SUCCESS) {
-                    // Drop the rest of this frame; the browser discards incomplete frames.
-                    chunks = null
-                    // A lost INFO/reply notification is not silently forgotten: ask for fresh info.
-                    if (wasMsg && infoSubscribed && !closed) events.onBleSubscribed()
+                    busyCount++
+                    val now = SystemClock.uptimeMillis()
+                    val backoff = minOf(250L, 20L * busyCount)
+                    busyUntil = now + backoff
+                    if (item != null) {
+                        if (item.isMsg) {
+                            // A reply/INFO notification failed: retry the same data at the front.
+                            // Never drop a reply because the queue happens to be full.
+                            msgQueue.addFirst(Msg(item.data, item.info, item.droppable))
+                        } else {
+                            // Busy/congested stack: put the SAME frame chunk back (keep chunks).
+                            var q = chunks
+                            if (q == null) { q = ArrayDeque(); chunks = q }
+                            q.addFirst(item.data)
+                        }
+                    }
+                    handler.removeCallbacks(pumpLater)
+                    handler.postDelayed(pumpLater, backoff)
+                } else {
+                    busyCount = 0
+                    busyUntil = 0L
                 }
                 pump()
             }
         }
+    }
+
+    // ---------------- incoming control messages / chunked text ----------------
+
+    /**
+     * A complete JSON control message arrived on CTL or BULK (single write or prepared write).
+     * Chunked text envelopes (text_part ... text_end) are reassembled here into one normal
+     * message: {"t":typ, "s":joined} (plus "id" for send). Everything else passes through.
+     * Runs on [handler].
+     */
+    private fun handleIncoming(dev: BluetoothDevice, text: String) {
+        if (text.isEmpty()) return
+        // Fast path: ordinary control messages skip the JSON parse (hover can arrive often).
+        if (!text.contains("text_part") && !text.contains("text_end")) { events.onBleControl(text); return }
+        val obj = try { JSONObject(text) } catch (_: Throwable) { events.onBleControl(text); return }
+        when (obj.optString("t")) {
+            "text_part" -> onTextPart(dev, obj)
+            "text_end" -> onTextEnd(dev, obj)
+            else -> events.onBleControl(text)
+        }
+    }
+
+    private fun onTextPart(dev: BluetoothDevice, o: JSONObject) {
+        val g = o.optString("g")
+        val typ = o.optString("typ")
+        val id = o.optString("id")
+        val i = o.optInt("i", -1)
+        val n = o.optInt("n", 0)
+        val s = o.optString("s")
+        if (g.isEmpty() || g.length > 64) return
+        if (typ != "text" && typ != "clip" && typ != "send") return
+        if (i < 0 || n < 1 || n > MAX_TEXT_PARTS || i >= n) return
+        val key = dev.address + "|" + g
+        var x = textXfers[key]
+        if (x == null) {
+            if (textXfers.size >= MAX_TEXT_XFERS) return
+            x = TextXfer(typ, id, n)
+            textXfers[key] = x
+        } else if (x.typ != typ || x.id != id || x.n != n) {
+            return
+        }
+        if (x.parts[i] != null) return
+        if (x.chars + s.length > MAX_TEXT_CHARS) {
+            textXfers.remove(key)
+            return
+        }
+        x.parts[i] = s
+        x.got++
+        x.chars += s.length
+    }
+
+    private fun onTextEnd(dev: BluetoothDevice, o: JSONObject) {
+        val g = o.optString("g")
+        if (g.isEmpty() || g.length > 64) return
+        val x = textXfers.remove(dev.address + "|" + g) ?: return
+        if (x.got != x.n) return
+        val sb = StringBuilder(x.chars)
+        for (i in 0 until x.n) {
+            val p = x.parts[i] ?: return
+            sb.append(p)
+        }
+        val out = JSONObject().put("t", x.typ).put("s", sb.toString())
+        if (x.id.isNotEmpty()) out.put("id", x.id)
+        events.onBleControl(out.toString())
     }
 
     // ---------------- sending ----------------
@@ -412,25 +717,132 @@ class BleServer(
      * Replies and info are kept (not dropped) when the queue is full; a droppable message is
      * evicted first if needed.
      */
+    private fun minimalInfoBytes(): ByteArray =
+        JSONObject().put("t", "info").put("m", mtu).toString().toByteArray(Charsets.UTF_8)
+
+    /** Evict droppable entries first, then replaceable info entries, to make room for [need]. */
+    private fun makeRoom(need: Int) {
+        while (msgQueue.size + need > MAX_MSG_QUEUE) {
+            var removed = false
+            val it = msgQueue.iterator()
+            while (it.hasNext()) {
+                if (it.next().droppable) { it.remove(); removed = true; break }
+            }
+            if (!removed) {
+                val it2 = msgQueue.iterator()
+                while (it2.hasNext()) {
+                    if (it2.next().info) { it2.remove(); removed = true; break }
+                }
+            }
+            if (!removed) break
+        }
+    }
+
+    private fun enqueueReplyParts(json: String, max: Int): Boolean {
+        if (json.length > MAX_REPLY_CHARS || max < 64) return false
+        val g = ++replyGen
+        val parts = buildReplyParts(json, g, max) ?: return false
+        if (parts.size > MAX_REPLY_PARTS) return false
+        makeRoom(parts.size + 1)
+        if (msgQueue.size + parts.size + 1 > HARD_MSG_QUEUE) {
+            Log.w("MirrorProBle", "Reply queue full; dropping chunked reply")
+            return false
+        }
+        for (p in parts) msgQueue.addLast(Msg(p, false, false))
+        val end = JSONObject().put("t", "reply_end").put("g", g).toString().toByteArray(Charsets.UTF_8)
+        msgQueue.addLast(Msg(end, false, false))
+        return true
+    }
+
     fun sendJson(json: String, isInfo: Boolean, droppable: Boolean = false) {
         val b = json.toByteArray(Charsets.UTF_8)
         handler.post {
-            if (isInfo) infoValue = b
-            if (!infoSubscribed || device == null) return@post
-            if (b.size > payloadMax()) return@post // too big for one notification; the browser can read INFO instead
-            if (isInfo) msgQueue.removeAll { it.info } // only the newest info matters
-            if (!isInfo && droppable && msgQueue.size >= 16) return@post
-            if (!droppable && msgQueue.size >= 64) {
-                var removed = false
-                val it = msgQueue.iterator()
-                while (it.hasNext()) {
-                    if (it.next().droppable) { it.remove(); removed = true; break }
-                }
-                if (!removed) return@post
+            val max = payloadMax()
+            if (isInfo) {
+                // M9: INFO read/notify must fit the negotiated ATT payload. With a small MTU
+                // store a tiny {"t":"info","m":<mtu>} so the browser can read it and refuse
+                // Bluetooth mode with a clear message; with a usable MTU chunk the full info.
+                infoValue = if (b.size <= max) b else minimalInfoBytes()
             }
-            msgQueue.add(Msg(b, isInfo, droppable))
-            pump()
+            if (!infoSubscribed || device == null) return@post
+            if (b.size <= max) {
+                if (isInfo) msgQueue.removeAll { it.info } // only the newest info matters
+                if (!isInfo && droppable && msgQueue.size >= 16) return@post
+                if (!isInfo && !droppable) {
+                    makeRoom(1)
+                    if (msgQueue.size >= HARD_MSG_QUEUE) {
+                        Log.w("MirrorProBle", "Reply queue full; dropping reply")
+                        return@post
+                    }
+                }
+                msgQueue.addLast(Msg(b, isInfo, droppable))
+                pump()
+                return@post
+            }
+            // Too big for one notification.
+            if (isInfo) {
+                if (mtu < MIN_BLE_MTU) {
+                    // Too small for Bluetooth features: send only the tiny MTU marker.
+                    val mini = minimalInfoBytes()
+                    if (mini.size <= max) {
+                        msgQueue.removeAll { it.info }
+                        msgQueue.addLast(Msg(mini, true, false))
+                        pump()
+                    }
+                    return@post
+                }
+                // Usable MTU but full info is larger than one packet (for example MTU 96):
+                // split it into reply_part envelopes; the page reassembles it as normal info.
+                if (enqueueReplyParts(json, max)) pump()
+                return@post
+            }
+            // Replies (clipboard text, file_done with a long name, ...) are split into
+            // reply_part envelopes. Never silently drop them while below the hard cap.
+            if (enqueueReplyParts(json, max)) pump()
         }
+    }
+
+    /**
+     * Split a long JSON reply into reply_part envelopes that each fit one notification
+     * (UTF-8 bytes <= maxBytes). Surrogate pairs are never split. Returns null if it cannot fit
+     * (for example an extremely small MTU).
+     */
+    private fun buildReplyParts(json: String, g: Int, maxBytes: Int): List<ByteArray>? {
+        if (json.isEmpty() || json.length > MAX_REPLY_CHARS) return null
+        val parts = ArrayList<String>()
+        var i = 0
+        val len = json.length
+        while (i < len) {
+            if (parts.size >= MAX_REPLY_PARTS) return null
+            // Binary search the largest end > i that fits; measure with worst-case index digits.
+            var lo = i + 1
+            var hi = len
+            var best = -1
+            while (lo <= hi) {
+                var mid = (lo + hi) ushr 1
+                if (mid < len && Character.isHighSurrogate(json[mid - 1]) && Character.isLowSurrogate(json[mid])) mid--
+                if (mid <= i) { lo = mid + 1; continue }
+                val probe = JSONObject()
+                    .put("t", "reply_part").put("g", g)
+                    .put("i", MAX_REPLY_PARTS - 1).put("n", MAX_REPLY_PARTS)
+                    .put("s", json.substring(i, mid))
+                    .toString().toByteArray(Charsets.UTF_8)
+                if (probe.size <= maxBytes) { best = mid; lo = mid + 1 } else hi = mid - 1
+            }
+            if (best <= i) return null
+            parts.add(json.substring(i, best))
+            i = best
+        }
+        val n = parts.size
+        val out = ArrayList<ByteArray>(n)
+        for (idx in 0 until n) {
+            val env = JSONObject()
+                .put("t", "reply_part").put("g", g).put("i", idx).put("n", n).put("s", parts[idx])
+                .toString().toByteArray(Charsets.UTF_8)
+            if (env.size > maxBytes) return null
+            out.add(env)
+        }
+        return out
     }
 
     /** A newly encoded JPEG. Any thread. Replaces any older frame that has not started sending. */
@@ -445,9 +857,12 @@ class BleServer(
     private fun payloadMax() = minOf(mtu - 3, MAX_ATTR)
 
     private fun resetSend() {
-        msgQueue.clear(); inFlightIsMsg.clear(); chunks = null; inFlightCount = 0
+        msgQueue.clear(); inFlight.clear(); chunks = null; inFlightCount = 0
+        busyCount = 0; busyUntil = 0L; inFlightAt = 0L
+        staleCallbacks = 0; staleAt = 0L
         pendingJpeg = null; lastJpeg = null; lastFrameAt = 0L; requested = false
-        prepared.clear()
+        prepared.clear(); preparedAt.clear()
+        textXfers.clear()
     }
 
     private fun requestFrame() {
@@ -460,11 +875,18 @@ class BleServer(
         if (closed) return
         val dev = device ?: return
         val s = server ?: return
-        val maxOut = if (overdrive) OD_WINDOW else 1
+        val now = SystemClock.uptimeMillis()
+        if (busyUntil > now) {
+            handler.removeCallbacks(pumpLater)
+            handler.postDelayed(pumpLater, maxOf(1L, busyUntil - now))
+            return
+        }
+        // After repeated busy callbacks fall back to one notification in flight.
+        val maxOut = if (overdrive && busyCount < 3) OD_WINDOW else 1
         while (inFlightCount < maxOut) {
             val msg = msgQueue.pollFirst()
             if (msg != null) {
-                if (!notify(s, dev, infoChar, msg.b, true)) {
+                if (!notify(s, dev, infoChar, msg.b, true, msg.info, msg.droppable)) {
                     msgQueue.addFirst(msg) // keep it: replies and info must not be lost
                     break
                 }
@@ -477,7 +899,6 @@ class BleServer(
                 if (!frameSubscribed) break
                 val jpeg = pendingJpeg
                 if (jpeg == null) { requestFrame(); break }
-                val now = SystemClock.uptimeMillis()
                 val wait = minFrameMs - (now - frameStartedAt)
                 if (wait > 0) { handler.removeCallbacks(pumpLater); handler.postDelayed(pumpLater, wait); break }
                 pendingJpeg = null
@@ -488,8 +909,11 @@ class BleServer(
                 // Start encoding the next frame while this one goes out.
                 requestFrame()
             }
-            val next = q.pollFirst() ?: break
-            if (!notify(s, dev, frameChar, next, false)) break
+            // Peek first: the chunk is removed only after the stack accepts it, so a failed
+            // (busy) notify retries the SAME chunk instead of dropping the frame.
+            val next = q.peekFirst() ?: break
+            if (!notify(s, dev, frameChar, next, false, false, false)) break
+            q.removeFirst()
         }
     }
 
@@ -540,7 +964,10 @@ class BleServer(
     }
 
     @Suppress("DEPRECATION")
-    private fun notify(s: BluetoothGattServer, dev: BluetoothDevice, c: BluetoothGattCharacteristic, value: ByteArray, isMsg: Boolean): Boolean {
+    private fun notify(
+        s: BluetoothGattServer, dev: BluetoothDevice, c: BluetoothGattCharacteristic,
+        value: ByteArray, isMsg: Boolean, info: Boolean, droppable: Boolean,
+    ): Boolean {
         val ok = try {
             if (Build.VERSION.SDK_INT >= 33) {
                 s.notifyCharacteristicChanged(dev, c, false, value) == android.bluetooth.BluetoothStatusCodes.SUCCESS
@@ -550,24 +977,78 @@ class BleServer(
             }
         } catch (_: Throwable) { false }
         if (ok) {
+            val now = SystemClock.uptimeMillis()
             inFlightCount++
-            inFlightIsMsg.addLast(isMsg)
-            inFlightAt = SystemClock.uptimeMillis()
+            inFlight.addLast(InFlight(isMsg, value, info, droppable, now))
+            inFlightAt = now
         } else {
-            // The stack is busy (or the link dropped). Retry this frame later from the newest image.
-            if (c === frameChar) chunks = null
+            // Busy stack (or link dropped): keep the frame chunks and retry the same data.
+            busyCount++
+            val backoff = minOf(250L, 20L * busyCount)
+            busyUntil = SystemClock.uptimeMillis() + backoff
             handler.removeCallbacks(pumpLater)
-            handler.postDelayed(pumpLater, 20)
+            handler.postDelayed(pumpLater, backoff)
         }
         return ok
     }
 
-    /** Watchdog: recovers from a lost onNotificationSent and refreshes a still screen. */
+    /** Watchdog: recovers from a lost onNotificationSent, retries GATT/advertising, refreshes a still screen. */
     private val tick: Runnable = object : Runnable {
         override fun run() {
             if (closed) return
             val now = SystemClock.uptimeMillis()
-            if (inFlightCount > 0 && now - inFlightAt > SENT_TIMEOUT_MS) { inFlightCount = 0; inFlightIsMsg.clear(); chunks = null }
+            // Expire abandoned prepared/long-write buffers.
+            if (preparedAt.isNotEmpty()) {
+                val it = preparedAt.entries.iterator()
+                while (it.hasNext()) {
+                    val e = it.next()
+                    if (now - e.value > PREPARED_TTL_MS) {
+                        prepared.remove(e.key)
+                        it.remove()
+                    }
+                }
+            }
+            if (inFlight.isNotEmpty() && inFlight.any { now - it.at > SENT_TIMEOUT_MS }) {
+                // M10: requeue timed-out notifications instead of dropping replies/frame chunks,
+                // and remember how many late callbacks belong to them.
+                val timedOut = ArrayList<InFlight>()
+                val keep = ArrayDeque<InFlight>()
+                for (e in inFlight) {
+                    if (now - e.at > SENT_TIMEOUT_MS) timedOut.add(e) else keep.add(e)
+                }
+                if (timedOut.isNotEmpty()) {
+                    for (e in timedOut.asReversed()) {
+                        if (e.isMsg) {
+                            msgQueue.addFirst(Msg(e.data, e.info, e.droppable))
+                        } else {
+                            var q = chunks
+                            if (q == null) { q = ArrayDeque(); chunks = q }
+                            q.addFirst(e.data)
+                        }
+                    }
+                    inFlight.clear()
+                    for (e in keep) inFlight.addLast(e)
+                    inFlightCount = inFlight.size
+                    inFlightAt = keep.maxOfOrNull { it.at } ?: 0L
+                    staleCallbacks += timedOut.size
+                    staleAt = now
+                    busyCount = 0
+                    busyUntil = 0L
+                    handler.removeCallbacks(pumpLater)
+                    pump()
+                }
+            }
+            if (wantRunning) {
+                if (server == null && now >= gattRetryAt) {
+                    startServer()
+                } else if (server != null && device == null && !advertising && !advTrying && now >= advRetryAt) {
+                    startAdvertising()
+                } else if (advTrying && now - advTryingAt > 5000L) {
+                    // No advertising callback arrived: retry so the phone never stays invisible.
+                    advTrying = false
+                    advRetryAt = now + 1000L
+                }
+            }
             val refresh = if (overdrive) 1200L else REFRESH_MS
             if (device != null && frameSubscribed && inFlightCount == 0 && (chunks == null) && pendingJpeg == null &&
                 now - lastFrameAt > refresh
@@ -588,7 +1069,16 @@ fun restoreName(ctx: Context) {
         val p = ctx.getSharedPreferences("mirrorpro", Context.MODE_PRIVATE)
         val orig = p.getString("btName", null) ?: return
         val a = ctx.getSystemService(BluetoothManager::class.java)?.adapter ?: return
-        if (a.name != orig) a.setName(orig)
+        val cur = try { a.name } catch (_: Throwable) { null }
+        if (cur != orig) {
+            // Keep btName unless the adapter is on and actually accepts the restore; otherwise
+            // the next start would think MirrorPro-<code> is the user's real name.
+            var enabled = false
+            try { enabled = a.isEnabled } catch (_: Throwable) {}
+            if (!enabled) return
+            val ok = try { a.setName(orig) } catch (_: Throwable) { false }
+            if (!ok) return // unnamed restore failed: keep btName so the next start can try again
+        }
         p.edit().remove("btName").apply()
     } catch (_: Throwable) {}
 }

@@ -9,7 +9,13 @@
   :root { color-scheme: light dark; }
   html, body { margin: 0; }
   body { font-family: system-ui, sans-serif; font-size: 14px; padding: 6px 10px; box-sizing: border-box;
-         height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+         height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+  @media (max-height: 620px) {
+    body { overflow-y: auto; }
+    #stage { min-height: 160px; }
+    #bar { gap: 3px; }
+    #top { gap: 5px; }
+  }
   #app { display: flex; flex-direction: column; flex: 1; min-height: 0; gap: 6px; }
   #app[hidden] { display: none; }
   #top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -20,7 +26,7 @@
   #stats { font-family: ui-monospace, monospace; font-size: 12px; }
   #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
            background: #000; border-radius: 6px; overflow: hidden; }
-  #stage:fullscreen { width: 100vw; height: 100vh; border-radius: 0; }
+  #stage:fullscreen { width: 100vw; height: 100vh; height: 100dvh; border-radius: 0; }
   #screen { position: relative; width: 100%; height: 100%; border: 1px solid GrayText; background: #000;
             touch-action: none; user-select: none; -webkit-user-select: none; cursor: default; }
   #screen.hovering { cursor: none; }
@@ -40,6 +46,10 @@
            background: rgba(255,255,255,0.45); border: 1px solid rgba(0,0,0,0.5); pointer-events: none;
            opacity: 0; transition: opacity 0.4s; }
   #touch.on { opacity: 1; transition: none; }
+  #tpNotice { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); max-width: 88%;
+              padding: 6px 10px; border-radius: 8px; background: rgba(0,0,0,0.72); color: #fff;
+              font-size: 12px; text-align: center; pointer-events: none; z-index: 500; }
+  #tpNotice[hidden] { display: none; }
   .linkbtn { background: none; border: none; padding: 0; color: LinkText; text-decoration: underline; cursor: pointer; font: inherit; }
   a.btn { display: inline-block; padding: 2px 8px; border: 1px solid ButtonBorder; border-radius: 4px;
           background: ButtonFace; color: ButtonText; text-decoration: none; font: inherit; }
@@ -66,6 +76,23 @@
   #help ul, #help ol { margin: 4px 0; padding-left: 20px; }
   #help li { margin: 2px 0; }
   #help p { margin: 4px 0; }
+  /* Phone screens: let the page scroll so the controls below the picture are reachable.
+     Desktop and Chromebook screens keep the full-height layout above with no page scroll. */
+  @media (max-width: 700px) {
+    body { height: auto; min-height: 100vh; min-height: 100dvh; overflow-x: hidden; overflow-y: auto; }
+    #app { flex: none; min-height: auto; }
+    #stage { flex: none; height: 56vh; height: 56dvh; min-height: 240px; }
+    .overlay { padding: 10px; overscroll-behavior: contain; }
+    .panel { width: 100%; box-sizing: border-box; max-height: 88vh; max-height: 88dvh; overscroll-behavior: contain; }
+  }
+  /* Phone landscape: short and wide, so scroll the page and keep a usable picture height. */
+  @media (orientation: landscape) and (max-width: 1000px) and (max-height: 500px) {
+    body { height: auto; min-height: 100vh; min-height: 100dvh; overflow-x: hidden; overflow-y: auto; }
+    #app { flex: none; min-height: auto; }
+    #stage { flex: none; height: 58vh; height: 58dvh; min-height: 200px; }
+    .overlay { padding: 10px; overscroll-behavior: contain; }
+    .panel { width: 100%; box-sizing: border-box; max-height: 88vh; max-height: 88dvh; overscroll-behavior: contain; }
+  }
 </style>
 </head>
 <body>
@@ -81,7 +108,7 @@
     <button id="scanQr" hidden title="Read the pairing code from the phone's QR with the camera">Scan QR</button>
   </span>
   <span id="status" title="Connection status">Not connected</span>
-  <span id="tpBadge" hidden title="Trackpad mode is on: a cursor is shown on the phone screen">Trackpad</span>
+  <span id="tpBadge" hidden title="Trackpad mode is on: touch the phone's own screen to move the cursor and tap. Picture input on this page is off in this mode.">Trackpad</span>
   <span id="stats" hidden></span>
   <button class="linkbtn" id="statsToggle" title="Show connection speed and latency">stats</button>
   <button class="linkbtn" id="setToggle" title="Picture and audio settings">settings</button>
@@ -94,7 +121,12 @@
     <video id="video" autoplay playsinline muted></video>
     <canvas id="canvas" hidden></canvas>
     <div id="touch"></div>
+    <div id="tpNotice" hidden>Trackpad mode: touch the phone's own screen to move the cursor and tap. Picture touches on this page do nothing in this mode.</div>
     <div id="msg">Start Mirror Pro on the phone and enter its code.</div>
+  </div>
+  <div id="drop" hidden>Drop a file to send it to the phone</div>
+  <div id="hoverCursor" hidden>
+    <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><path d="M4.99 3.35 Q4 2.5 4 1.2 L4 15.7 Q4 17 4.98 16.15 L6.92 14.45 Q7.9 13.6 8.4 14.8 L9.9 18.4 Q10.4 19.6 11.59 19.08 L11.71 19.02 Q12.9 18.5 12.39 17.3 L10.91 13.8 Q10.4 12.6 11.7 12.6 L14.5 12.6 Q15.8 12.6 14.81 11.76 Z" fill="#FF8A1E" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>
   </div>
 </main>
 
@@ -102,7 +134,7 @@
   <div class="row" id="rowMode">
     <span class="grp" role="group" aria-label="Control mode">
       <button id="modeTouch" class="mode on" title="Touch the video to control the phone">Touch</button>
-      <button id="modePad" class="mode" title="Trackpad mode: show a cursor on the phone screen; drag anywhere on the phone to move it, tap the phone screen to tap at the cursor">Trackpad</button>
+      <button id="modePad" class="mode" title="Trackpad mode: a cursor appears on the phone screen; touch the phone's own screen to move it and tap. The picture here does not move the cursor in this mode.">Trackpad</button>
     </span>
     <span class="grp">
       <button id="full" title="Fullscreen the phone picture">Full</button>
@@ -154,6 +186,7 @@
       faster auto quality, newest-frame dropping. It still will not reach HD.</span></p>
     <p><label><input id="sAudio" type="checkbox"> Phone audio</label> <span class="note" id="sAudioNote"></span></p>
     <p><label><input id="sTouch" type="checkbox"> Show touches</label> <span id="sTouchNote"></span></p>
+    <p><button id="signOut">Sign out</button> <span id="signOutNote" class="note" aria-live="polite"></span></p>
   </div>
 </div>
 
@@ -168,20 +201,21 @@
       <li>Open Mirror Pro. Tap <b>Start now</b> on the screen-sharing prompt (one tap per session). Allow Nearby devices for Bluetooth, notifications, and Modify system settings (for dim screen, rotate and show touches).</li>
       <li>Tap <b>Enable control</b> and turn on "Mirror Pro control". On Samsung, if the switch is greyed out: Settings, Apps, Mirror Pro, the &#8942; menu, Allow restricted settings, then turn it on.</li>
       <li>Open this site, type the 6-character code shown on the phone, and press <b>Connect</b>. Or press <b>Scan QR</b> and show the phone's QR to the camera.</li>
-      <li><b>Updates later</b>: the app checks for updates by itself. Open Mirror Pro and look at <b>App update</b>: it shows the installed version, and when a new version is out it shows the new version and an <b>Update</b> button. Tap <b>Update</b> to download and install it inside the app (the first time Android asks you to allow installs from Mirror Pro). If Android asks to confirm the install, open the <b>Mirror Pro update ready</b> notification and tap Install. If an update fails or times out, the button changes to <b>Retry</b>.</li>
+      <li><b>Updates later</b>: the app checks for updates by itself. Open Mirror Pro and look at <b>App update</b>: it shows the installed version, and when a new version is out it shows the new version and an <b>Update</b> button. Tap <b>Update</b> to download and install it inside the app (the first time Android asks you to allow installs from Mirror Pro). If Android asks to confirm the install, open the <b>Mirror Pro update ready</b> notification and tap Install. If notifications are off, return to Mirror Pro and tap <b>Install</b> (it also reopens by itself when you come back). If an update fails or times out, the button changes to <b>Retry</b>.</li>
     </ol>
 
     <h3>Use it</h3>
     <ul>
-      <li><b>Touch mode</b>: click the video to tap the phone, hold half a second for a long press, drag to swipe. Two fingers on the picture (a two-finger drag on a Chromebook trackpad, or the wheel) press down at the cursor on the phone and drag the content in the direction you move; let go to release. Taps and drags work on anything, including Settings, system dialogs, permission prompts, the install prompt, the notification shade, the keyboard and the navigation bar.</li>
-      <li><b>Trackpad mode</b>: press <b>Trackpad</b> here (or Trackpad mode in the phone app). Only a cursor appears on the phone screen; the phone keeps showing its normal home screen or app. Drag one finger anywhere on the whole phone screen to move the cursor (smooth, same speed in every direction). The cursor reaches the full screen, including the bottom navigation bar, so you can tap Back, Home and Recents. Tap the phone screen to tap the phone at the cursor (not at the finger); taps click apps, Settings, system dialogs, permission prompts, the install button, the notification shade, the keyboard and the navigation bar. Hold still about half a second for a long press at the cursor, then move to drag; or tap, then touch again quickly and move to drag. Two fingers up/down scroll the phone at the cursor; a quick two-finger tap is a long press. Press <b>Touch</b> to go back. The page buttons still work with the Chromebook mouse or touch screen.</li>
+      <li><b>Touch mode</b>: click the video to tap the phone, hold half a second for a long press, drag to swipe. Two fingers on the picture (a two-finger drag on a Chromebook trackpad or touchscreen, or the wheel) press down at the cursor on the phone and drag the content in the direction you move; let go to release. The wheel and arrow keys use the same scroll direction (scrolling down drags the content up, scrolling up drags it down). Ctrl+wheel (pinch) is ignored. Taps and drags work on anything, including Settings, system dialogs, permission prompts, the install prompt, the notification shade, the keyboard and the navigation bar.</li>
+      <li><b>Trackpad mode</b>: press <b>Trackpad</b> here (or Trackpad mode in the phone app). Only a cursor appears on the phone screen; the phone keeps showing its normal home screen or app. <b>The cursor is moved on the phone itself: touch the phone's own screen</b>, not the picture on this page. Drag one finger anywhere on the whole phone screen to move the cursor (smooth, same speed in every direction). The cursor reaches the full screen, including the bottom navigation bar, so you can tap Back, Home and Recents. Tap the phone screen to tap the phone at the cursor (not at the finger); taps click apps, Settings, system dialogs, permission prompts, the install button, the notification shade, the keyboard and the navigation bar. Hold still about half a second for a long press at the cursor, then lift your finger; or tap, then touch again quickly and move to drag, then lift your finger (the drag lands when you lift, so a real finger on the screen never cancels it). Two fingers up/down scroll the phone at the cursor when you lift them; a quick two-finger tap (without moving) is a long press. Press <b>Trackpad</b> again or <b>Touch</b> to go back. The page buttons still work with the Chromebook mouse or touch screen, but the picture area on this page does not move the cursor: touching it shows a short notice with this reminder.</li>
       <li><b>Hover pointer</b>: when the mouse moves over the video, the same rounded orange/white pointer follows smoothly on the phone screen (not in Trackpad mode), and hides when the mouse rests.</li>
-      <li><b>Typing</b>: keys go to the phone's focused text field. <b>Enter</b> in the Type box sends the text and finds and clicks the app's Send button (ChatGPT, Freebuff, WhatsApp, Messages and other apps) without moving the pointer. If no text field is found, the text goes back into the Type box. Enter in an empty box sends a plain Enter. <b>Arrow keys swipe</b>; <b>Shift+Arrow</b> or arrows typed in the Type box move the caret.</li>
-      <li><b>Phone clipboard</b>: the box under the controls shows the phone clipboard. <b>Refresh</b> reads it again, <b>Copy</b> copies it to the Chromebook, <b>Send to phone</b> sends the Chromebook clipboard to the phone. Android hides the clipboard from apps in the background: open Mirror Pro on the phone, then tap Refresh.</li>
+      <li><b>Typing</b>: keys go to the phone's focused text field. <b>Enter</b> in the Type box sends the text: the phone types it into the focused field, confirms the text landed, then finds and clicks the app's Send button (ChatGPT, Freebuff, WhatsApp, Messages and other apps) without moving the pointer. The send only counts as done when the same text field is confirmed empty after the action. If the field is missing or the text did not land, the error is shown and the text goes back into the Type box. Enter in an empty box sends a plain Enter. If the phone is already sending another message it replies "busy"; wait and try again. On Bluetooth the reply can take up to about 7 seconds; a late reply still counts. <b>Arrow keys swipe</b>; <b>Shift+Arrow</b> or arrows typed in the Type box move the caret.</li>
+      <li><b>Phone clipboard</b>: the box under the controls shows the phone clipboard. <b>Refresh</b> reads it again, <b>Copy</b> copies it to the Chromebook, <b>Send to phone</b> sends the Chromebook clipboard to the phone. Android hides the clipboard from apps in the background: open Mirror Pro on the phone, then tap Refresh. On Bluetooth long clipboard text is split into chunks and Send to phone waits for the phone to confirm it set the clipboard. Bluetooth needs a packet size (MTU) of at least 96; below that the page stops with a clear message.</li>
       <li><b>Full</b> fullscreen, <b>Rotate L / Rotate R</b> turn the phone screen, <b>Rec</b> records the picture (no sound), <b>File</b> or dropping a file on the page sends it to the phone's Downloads folder.</li>
       <li><b>Phone audio</b> (settings, Wi-Fi only) plays the phone's media sound here. DRM-protected apps stay silent.</li>
       <li><b>Lock</b> locks the phone and pauses mirroring. Unlock the phone and tap Resume in the app or in its notification.</li>
-      <li><b>Bluetooth mode</b> (no Wi-Fi needed): on the phone pick Bluetooth, then press <b>Bluetooth</b> here and pick <b>MirrorPro-&lt;code&gt;</b>. It is much slower than Wi-Fi. <b>Overdrive</b> (settings) pushes Bluetooth harder but still will not reach HD. Phone audio needs Wi-Fi.</li>
+      <li><b>Bluetooth mode</b> (no Wi-Fi needed): on the phone pick Bluetooth, then press <b>Bluetooth</b> here and pick <b>MirrorPro-&lt;code&gt;</b>. It is much slower than Wi-Fi. <b>Overdrive</b> (settings) pushes Bluetooth harder but still will not reach HD. Phone audio needs Wi-Fi. Long text (typed messages, pasted text and clipboard sends) is split into small chunks and sent one at a time over Bluetooth; a message is not sent until all its text writes succeeded.</li>
+      <li><b>Sign out</b> (bottom of Settings): ends this trusted device, so the site shows the login gate again.</li>
     </ul>
 
     <h3>Keyboard shortcuts</h3>
@@ -200,19 +234,14 @@
     <h3>Relay (TURN)</h3>
     <p class="note">Only needed when a network blocks direct peer-to-peer (school or work Wi-Fi, VPN, mobile data). Use your own TURN server, e.g. a free Metered or Cloudflare TURN key.</p>
     <p>URLs <input id="rUrls" size="50" placeholder="turn:example.com:443?transport=tcp"></p>
-    <p>Username <input id="rU" size="20"> Password <input id="rP" size="20" type="password"> <button id="rSave">Save</button></p>
+    <p>Username <input id="rU" size="20"> Password <input id="rP" size="20" type="password"> <button id="rSave">Save</button> <span id="rNote" class="note"></span></p>
   </div>
 </div>
 
-<div id="drop" hidden>Drop a file to send it to the phone</div>
 <div id="qrBox" hidden>
   <video id="qrVideo" playsinline muted></video>
   <p id="qrMsg">Point the Chromebook camera at the QR on the phone.</p>
   <button id="qrCancel">Cancel</button>
-</div>
-<div id="hoverCursor" hidden>
-  <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><path d="M4.99 3.35 Q4 2.5 4 1.2 L4 15.7 Q4 17 4.98 16.15 L6.92 14.45 Q7.9 13.6 8.4 14.8 L9.9 18.4 Q10.4 19.6 11.59 19.08 L11.71 19.02 Q12.9 18.5 12.39 17.3 L10.91 13.8 Q10.4 12.6 11.7 12.6 L14.5 12.6 Q15.8 12.6 14.81 11.76 Z" fill="#FF8A1E" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>
-</div>
 </div>
 <script>
 (function () {
@@ -226,13 +255,35 @@
     $("app").hidden = false;
 
     var SERVER = "wss://0.peerjs.com:443/peerjs?key=peerjs";
+  // STUN only by default. The old public OpenRelay TURN server is dead (discard address), so it
+  // is gone; a custom relay saved under Relay below is used here and also sent to the phone.
   var ICE = [
     { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302", "stun:stun2.l.google.com:19302"] },
-    { urls: ["stun:stun.cloudflare.com:3478", "stun:global.stun.twilio.com:3478"] },
-    { urls: ["turn:openrelay.metered.ca:80", "turn:openrelay.metered.ca:443", "turn:openrelay.metered.ca:443?transport=tcp"],
-      username: "openrelayproject", credential: "openrelayproject" }
+    { urls: ["stun:stun.cloudflare.com:3478", "stun:global.stun.twilio.com:3478"] }
   ];
-  try { var R = JSON.parse(localStorage.getItem("mp_relay") || "null"); if (R && R.urls) ICE.push({ urls: R.urls.split(/[\s,]+/).filter(Boolean), username: R.u, credential: R.p }); } catch (e) {}
+  function relayInfo() {
+    try {
+      var R = JSON.parse(localStorage.getItem("mp_relay") || "null");
+      if (R && typeof R === "object" && !Array.isArray(R) && typeof R.urls === "string") {
+        var urls = R.urls.split(/[\s,]+/).map(function (s) { return s.trim(); })
+          .filter(function (s) { return s && s.length <= 300 && /^(turns?|stuns?):/i.test(s); })
+          .slice(0, 8);
+        if (urls.length) return {
+          urls: urls.join(" "),
+          u: typeof R.u === "string" ? R.u.slice(0, 256) : "",
+          p: typeof R.p === "string" ? R.p.slice(0, 256) : ""
+        };
+      }
+    } catch (e) {}
+    return null;
+  }
+  function relayForPhone() { return relayInfo() || { urls: "", u: "", p: "" }; }
+  (function () {
+    var r = relayInfo();
+    if (r) {
+      try { ICE.push({ urls: r.urls.split(/\s+/), username: r.u, credential: r.p }); } catch (e) {}
+    }
+  })();
   var CONNECT_TIMEOUT = 35000;
 
   var codeEl = $("code"), connectBtn = $("connect"), statusEl = $("status"), statsEl = $("stats");
@@ -256,9 +307,11 @@
 
   var ws = null, pc = null, dc = null, dcBulk = null, hbTimer = null, pingTimer = null, statsTimer = null, timeoutTimer = null, retryTimer = null;
   var myId = "", dst = "", connId = "", pendingCands = [], remoteSet = false;
-  var wanted = false, wasConnected = false, retries = 0;
+  var wanted = false, wasConnected = false, retries = 0, stableTimer = null;
+  var replaceOnNextOffer = false;
   var info = null, rtt = null, controlOff = false;
-  var audioPausedByPhone = false, sendPending = {}, sendInFlight = 0, sendSeq = 0;
+  var audioPausedByPhone = false, sendPending = Object.create(null), sendInFlight = 0, sendSeq = 0;
+  var rtcWatchdog = null, clipTimer = null, fileXfer = null;
 
   function rand(n) {
     var a = "abcdefghijklmnopqrstuvwxyz0123456789", s = "";
@@ -276,6 +329,7 @@
   function wsSend(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
 
   function connect() {
+    if (bleOn) { setStatus("Disconnect Bluetooth first"); return; }
     var code = codeEl.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
     codeEl.value = code;
     if (code.length !== 6) { setStatus("Enter the 6-character code from the phone"); codeEl.focus(); return; }
@@ -300,6 +354,7 @@
     sock.onmessage = function (ev) {
       if (ws !== sock) return;
       var m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (!m || typeof m !== "object" || Array.isArray(m)) return;
       onServer(m);
     };
     sock.onerror = function () { if (ws === sock) setStatus("Signaling server error"); };
@@ -315,7 +370,8 @@
   }
 
   function onServer(m) {
-    var p = m.payload || {};
+    if (!m || typeof m !== "object" || Array.isArray(m)) return;
+    var p = (m.payload && typeof m.payload === "object" && !Array.isArray(m.payload)) ? m.payload : {};
     switch (m.type) {
       case "OPEN": makeOffer(); break;
       case "ANSWER":
@@ -333,10 +389,20 @@
         else pendingCands.push(p.candidate);
         break;
       case "EXPIRE":
-        fail("Phone not found. Open Mirror Pro, tap Start, and check the code.");
+        // Phone is not registered: do not auto-retry forever (audit M3).
+        stopForLeave("Phone not found. Open Mirror Pro, tap Start, and check the code.", "Press Connect to try again.");
         break;
       case "LEAVE":
-        if (m.src === dst) fail("Phone stopped sharing");
+        if (m.src !== dst) break;
+        if (p.reason === "busy") {
+          replaceOnNextOffer = true;
+          stopForLeave("Another device is already connected to the phone.", "Press Connect to take over.");
+        } else if (p.reason === "replaced") {
+          replaceOnNextOffer = true;
+          stopForLeave("Another device took over the connection.", "Press Connect to reconnect.");
+        } else {
+          stopForLeave("Phone stopped sharing", "");
+        }
         break;
       case "ID-TAKEN": case "INVALID-KEY": case "ERROR":
         fail("Server error: " + (p.msg || m.type));
@@ -347,6 +413,8 @@
   function makeOffer() {
     connId = "mc_" + rand(12);
     remoteSet = false; pendingCands = [];
+    var askReplace = replaceOnNextOffer;
+    replaceOnNextOffer = false;
     pc = new RTCPeerConnection({ iceServers: ICE });
     var tr = pc.addTransceiver("video", { direction: "recvonly" });
     try {
@@ -383,22 +451,49 @@
       var s = pc.connectionState;
       if (s === "connected") {
         clearTimeout(timeoutTimer);
-        wasConnected = true; retries = 0;
+        if (rtcWatchdog) { clearTimeout(rtcWatchdog); rtcWatchdog = null; }
+        wasConnected = true;
+        // Reset the retry budget only after the link has been stable for 30 s (audit M3).
+        if (stableTimer) clearTimeout(stableTimer);
+        stableTimer = setTimeout(function () {
+          stableTimer = null;
+          if (wanted && pc === myPc && myPc.connectionState === "connected") retries = 0;
+        }, 30000);
         setStatus(connectedStatus());
         setMsg(infoMsg(""));
         startStats();
       } else if (s === "disconnected") {
         setStatus("Connection unstable");
+        // WebRTC sometimes recovers by itself; if it does not, fail over to a fresh connection.
+        if (!rtcWatchdog) rtcWatchdog = setTimeout(function () {
+          rtcWatchdog = null;
+          if (pc === myPc && myPc.connectionState === "disconnected") fail("Connection lost. Make sure both are on the same Wi-Fi.");
+        }, 6000);
       } else if (s === "failed") {
+        if (rtcWatchdog) { clearTimeout(rtcWatchdog); rtcWatchdog = null; }
         fail("Connection lost. Make sure both are on the same Wi-Fi.");
+      } else if (s === "closed") {
+        if (rtcWatchdog) { clearTimeout(rtcWatchdog); rtcWatchdog = null; }
       }
     };
     pc.createOffer().then(function (o) { return pc.setLocalDescription(o); }).then(function () {
       if (pc !== myPc) return;
       var d = pc.localDescription;
-      wsSend({ type: "OFFER", dst: dst, payload: { sdp: { type: d.type, sdp: d.sdp }, type: "media", connectionId: connId, metadata: {} } });
+      wsSend({ type: "OFFER", dst: dst, payload: {
+        sdp: { type: d.type, sdp: d.sdp }, type: "media", connectionId: connId, metadata: {},
+        replace: askReplace, relay: relayForPhone()
+      } });
       setStatus("Calling phone");
     }).catch(function (e) { fail("Could not create offer: " + e.message); });
+  }
+
+  // LEAVE (busy/replaced/stopped): stop auto-retry; the user can press Connect to act again.
+  function stopForLeave(text, hint) {
+    wanted = false; wasConnected = false; retries = 0;
+    teardown(false);
+    connectBtn.textContent = "Connect";
+    setStatus(text);
+    setMsg(text + (hint ? "\n" + hint : ""));
   }
 
   function fail(text) {
@@ -418,13 +513,30 @@
     }
   }
 
+  function resetSessionUi() {
+    restorePendingSendText();
+    cancelSendPending();
+    cancelFileTransfer();
+    clearClipAck();
+    if (clipTimer) { clearTimeout(clipTimer); clipTimer = null; }
+    if (clipBox) clipBox.value = "";
+    if (clipNote) clipNote.textContent = "";
+    info = null; controlOff = false; audioPausedByPhone = false;
+    aspect = 9 / 22;
+    try { fitScreen(); } catch (e) {}
+    var n = $("typeNote"); if (n) n.textContent = "";
+  }
+
   function teardown(sendLeave) {
     clearTimeout(timeoutTimer); clearTimeout(retryTimer);
+    if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; }
+    if (rtcWatchdog) { clearTimeout(rtcWatchdog); rtcWatchdog = null; }
     clearInterval(pingTimer); clearInterval(statsTimer); clearInterval(hbTimer);
     if (sendLeave && dst) wsSend({ type: "LEAVE", dst: dst });
     stopRecIfAny();
-    stopAudio(); tpShow(false); hoverHide();
-    cancelPointer(); cancelSendPending(); cancelTwoFingerDrag();
+    stopAudio(true); tpShow(false); hoverHide();
+    cancelPointer(); cancelTwoFingerDrag(); resetTouchTracking();
+    resetSessionUi();
     if (dc) { try { dc.close(); } catch (e) {} dc = null; }
     if (dcBulk) { try { dcBulk.close(); } catch (e) {} dcBulk = null; }
     if (pc) { try { pc.close(); } catch (e) {} pc = null; }
@@ -434,7 +546,7 @@
   }
 
   function disconnect() {
-    wanted = false; wasConnected = false;
+    wanted = false; wasConnected = false; replaceOnNextOffer = false;
     teardown(true);
     connectBtn.textContent = "Connect";
     setStatus("Not connected");
@@ -442,8 +554,11 @@
   }
 
   connectBtn.onclick = function () { if (bleOn) return; if (wanted) disconnect(); else connect(); };
-  codeEl.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); if (!wanted) connect(); } });
-  window.addEventListener("pagehide", function () { if (dst && ws) wsSend({ type: "LEAVE", dst: dst }); });
+  codeEl.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); if (!wanted && !bleOn) connect(); } });
+  window.addEventListener("pagehide", function () {
+    if (dst && ws) wsSend({ type: "LEAVE", dst: dst });
+    try { qrStop(); } catch (e) {}
+  });
 
   // ---------------- control channel ----------------
 
@@ -454,6 +569,7 @@
   function linkOpen() { return bleOn ? !!bleCtl : !!(dc && dc.readyState === "open"); }
 
   function onCtlOpen() {
+    send({ t: "info_get" });
     sendCfg();
     sendAudioState();
     refreshClipboard();
@@ -485,10 +601,49 @@
 
   function onPhoneJson(text) {
     var m; try { m = JSON.parse(text); } catch (e) { return; }
+    if (!m || typeof m !== "object" || Array.isArray(m)) return;
+    // Long BLE replies are split by BleServer into reply_part envelopes and a final
+    // reply_end. Reassemble the original JSON text, then handle it as one message.
+    if (m.t === "reply_part") {
+      var g = m.g;
+      if ((typeof g !== "number" && typeof g !== "string") || typeof m.s !== "string" ||
+          !Number.isInteger(m.i) || !Number.isInteger(m.n) || m.n < 1 || m.n > 4096 || m.i < 0 || m.i >= m.n || m.s.length > 1048576) return;
+      if (bleReply.g !== g) bleReply = { g: g, n: m.n, parts: new Array(m.n), got: 0, len: 0 };
+      if (bleReply.n !== m.n || bleReply.got > bleReply.n) { bleReply = { g: null, n: 0, parts: null, got: 0, len: 0 }; return; }
+      if (bleReply.parts[m.i] === undefined) {
+        bleReply.parts[m.i] = m.s;
+        bleReply.got++;
+        bleReply.len += m.s.length;
+        if (bleReply.len > 1048576) { bleReply = { g: null, n: 0, parts: null, got: 0, len: 0 }; return; }
+      }
+      return;
+    }
+    if (m.t === "reply_end") {
+      var endG = m.g;
+      var ok = bleReply.parts && bleReply.g === endG && bleReply.got === bleReply.n;
+      var joined = ok ? bleReply.parts.join("") : null;
+      bleReply = { g: null, n: 0, parts: null, got: 0, len: 0 };
+      if (joined !== null && joined.length <= 1048576) onPhoneJson(joined);
+      return;
+    }
+    if (typeof m.t !== "string") return;
     if (m.t === "pong" && typeof m.ts === "number") rtt = Math.round(performance.now() - m.ts);
     else if (m.t === "info") {
+      // Small-MTU marker from the phone: {"t":"info","m":<mtu>} (audit M9). Merge it into the
+      // existing info so a later/earlier full info keeps w/h, and refuse BLE below MIN_BLE_MTU.
+      if (typeof m.m === "number" && typeof m.mtu !== "number" && typeof m.w !== "number") {
+        info = Object.assign({}, info || {}, { mtu: m.m });
+        if (bleOn && m.m < MIN_BLE_MTU) {
+          bleFail("Bluetooth packet size is too small (MTU " + m.m + "). Move the Chromebook closer to the phone and try again.");
+        }
+        return;
+      }
       info = m;
-      if (m.w > 0 && m.h > 0) { aspect = m.w / m.h; fitScreen(); }
+      if (bleOn && typeof m.mtu === "number" && m.mtu < MIN_BLE_MTU) {
+        bleFail("Bluetooth packet size is too small (MTU " + m.mtu + "). Move the Chromebook closer to the phone and try again.");
+        return;
+      }
+      if (typeof m.w === "number" && typeof m.h === "number" && m.w > 0 && m.h > 0) { aspect = m.w / m.h; fitScreen(); }
       controlOff = m.control === false;
       if (typeof m.tp === "boolean") tpShow(m.tp);
       if (m.paused) audioPausedByPhone = true;
@@ -507,16 +662,22 @@
       $("sTouchNote").textContent = m.phone === false ? "(this phone doesn't allow showing its own taps; browser touches still show)" : "";
     } else if (m.t === "error" && m.m === "control_off") {
       if (!controlOff) { controlOff = true; setStatus(connectedStatus()); }
+    } else if (m.t === "error" && typeof m.m === "string" && m.m) {
+      setStatus(m.m);
+      setMsg(m.m);
     } else if (m.t === "tp") {
       if (typeof m.on === "boolean") tpShow(m.on);
     } else if (m.t === "clip") {
       onPhoneClip(m);
     } else if (m.t === "clip_ok") {
+      var hadAck = !!clipAck;
+      clearClipAck();
+      if (hadAck && clipNote) clipNote.textContent = m.ok ? "Sent to the phone clipboard" : "Could not set the phone clipboard";
       setStatus(m.ok ? "Copied to the phone clipboard" : "Could not set the phone clipboard");
     } else if (m.t === "rotate") {
       setStatus(m.ok ? "Phone rotated" : "Allow Modify system settings on the phone to rotate");
     } else if (m.t === "file_done") {
-      setStatus(m.ok ? "Saved to the phone's Downloads: " + (m.name || "") : "File failed: " + (m.err || "error"));
+      onFileDone(m);
     } else if (m.t === "audio") {
       if (m.err) {
         audioOn = false;
@@ -536,28 +697,82 @@
         $("sAudioNote").textContent = "";
       }
     } else if (m.t === "send") {
-      var ps = sendPending[m.id];
-      if (!ps) return;
-      clearTimeout(ps.timer); delete sendPending[m.id]; sendInFlight = 0;
-      var note = $("typeNote");
-      if (m.ok) {
-        var howText = m.how === "button" ? "Send button" : (m.how === "ime" || m.how === "ime_action") ? "keyboard action" :
-          m.how === "tap" ? "tap" : m.how === "ime_key" ? "keyboard Send key" : (m.how || "ok");
-        note.textContent = "Sent (" + howText + ")";
-        setStatus("Sent");
-      } else if (m.err === "no_field") {
-        if (!textEl.value) textEl.value = ps.text;
-        note.textContent = "No text box is focused on the phone. Tap the phone's text box, then press Enter again.";
-        setStatus("No text field on the phone");
-      } else if (m.err === "control_off") {
-        if (!textEl.value) textEl.value = ps.text;
-        note.textContent = "Turn on Enable control on the phone, then press Enter again.";
-        setStatus("Control is off on the phone");
-      } else {
-        // Text reached the phone field, but the Send button was not found: tap Send on the phone.
-        note.textContent = "Text typed, but no Send button was found. Tap Send on the phone.";
-        setStatus("No Send button found");
-      }
+      onSendReply(m);
+    }
+  }
+
+  function ownPending(id) {
+    var key = (typeof id === "string" || typeof id === "number") ? String(id) : "";
+    if (!key) return null;
+    if (!Object.prototype.hasOwnProperty.call(sendPending, key)) return null;
+    var ps = sendPending[key];
+    return (ps && typeof ps === "object") ? ps : null;
+  }
+
+  /** Restore the newest unsent/timed-out text into the Type box when it is empty. */
+  function restorePendingSendText() {
+    if (!textEl || textEl.value) return;
+    var best = null;
+    for (var k in sendPending) {
+      if (!Object.prototype.hasOwnProperty.call(sendPending, k)) continue;
+      var ps = sendPending[k];
+      if (ps && typeof ps === "object" && typeof ps.text === "string" && (!best || ps.seq > best.seq)) best = ps;
+    }
+    if (best) textEl.value = best.text;
+  }
+
+  function onSendReply(m) {
+    var ps = ownPending(m.id);
+    if (!ps) return; // unknown, stale or duplicate reply: ignore
+    if (typeof m.ok !== "boolean") return;
+    var key = String(m.id);
+    if (ps.timer) clearTimeout(ps.timer);
+    delete sendPending[key];
+    if (sendInFlight === ps.id) sendInFlight = 0;
+    var note = $("typeNote");
+    var restore = function () { if (!textEl.value && typeof ps.text === "string") textEl.value = ps.text; };
+    if (m.ok === true) {
+      if (sendInFlight && sendInFlight !== ps.id) { setStatus("Sent the earlier message"); return; }
+      var how = typeof m.how === "string" ? m.how : "";
+      var howText = how === "button" ? "Send button" : (how === "ime" || how === "ime_action") ? "keyboard action" :
+        how === "tap" ? "tap" : how === "ime_key" ? "keyboard Send key" : (how || "ok");
+      note.textContent = "Sent (" + howText + ")";
+      setStatus("Sent");
+      return;
+    }
+    var err = typeof m.err === "string" ? m.err : "";
+    if (err === "no_field") {
+      restore();
+      note.textContent = "No text box is focused on the phone. Tap the phone's text box, then press Enter again.";
+      setStatus("No text field on the phone");
+    } else if (err === "text_failed") {
+      restore();
+      note.textContent = "The text did not reach the phone's text box. Press Enter to try again.";
+      setStatus("Text did not reach the phone");
+    } else if (err === "control_off") {
+      restore();
+      note.textContent = "Turn on Enable control on the phone, then press Enter again.";
+      setStatus("Control is off on the phone");
+    } else if (err === "busy") {
+      restore();
+      note.textContent = "The phone is still sending the last message. Wait a moment, then press Enter again.";
+      setStatus("The phone is busy sending");
+    } else if (err === "send_failed") {
+      restore();
+      note.textContent = "The phone could not run the send action. Check the phone and press Enter again.";
+      setStatus("Send failed");
+    } else if (err === "no_button") {
+      note.textContent = "Text typed, but no Send button was found. Tap Send on the phone.";
+      setStatus("No Send button found");
+    } else if (err === "not_cleared") {
+      note.textContent = "The phone text box still has text, so the send was not confirmed. Check the phone before trying again.";
+      setStatus("Send not confirmed");
+    } else if (err === "ime_no_effect" || err === "click_failed" || err === "tap_no_effect") {
+      note.textContent = "Text typed, but the phone did not confirm the send. Tap Send on the phone if it is still there.";
+      setStatus("Send not confirmed");
+    } else {
+      note.textContent = "Send failed" + (err ? " (" + err + ")" : "") + ". Check the phone and try again.";
+      setStatus("Send failed");
     }
   }
 
@@ -570,15 +785,84 @@
   var BLE_INFO = "8a1f0004-4d50-4f52-9a3c-6d6972726f72";
   var BLE_BULK = "8a1f0005-4d50-4f52-9a3c-6d6972726f72";
   var BLE_OFF_MSG = "Bluetooth isn't available in this browser (school admins can turn it off).";
-  var bleOn = false, bleDev = null, bleCtl = null, bleBulk = null, bleInfoChar = null, bleQ = Promise.resolve(), blePending = 0, bleBulkQ = Promise.resolve(), bleBulkPending = 0, bleWanted = false, bleRetries = 0;
+  var bleOn = false, bleDev = null, bleCtl = null, bleBulk = null, bleInfoChar = null, bleFrameChar = null;
+  var bleQ = Promise.resolve(), blePending = 0, bleBulkQ = Promise.resolve(), bleBulkPending = 0;
+  var bleWanted = false, bleRetries = 0, bleGen = 0, bleLinkGen = 0, bleReconnectTimer = null;
+  var bleInfoHandler = null, bleInfoHandlerChar = null, bleFrameHandler = null, bleFrameHandlerChar = null;
   var bleHoverPending = null, bleHoverTimer = null, bleHoverBusy = false;
+  var bleReply = { g: null, n: 0, parts: null, got: 0, len: 0 };
+  var BLE_MAX_RETRIES = 10;
+  var BLE_RETRY_DELAYS = [1000, 1000, 2000, 2000, 4000, 4000, 6000, 6000, 6000, 6000];
+  var MIN_BLE_MTU = 96;
   var fr = { id: -1, count: 0, got: 0, parts: null, done: true };
-  var decoding = false, nextBlob = null, ctx2d = null;
+  var decoding = false, decodeGen = 0, nextBlob = null, ctx2d = null;
   var bleFrames = 0, bleBytes = 0, bleStatAt = 0, blePing = null;
+  var MAX_BLE_CTL_QUEUE = 64;
 
   function bleUnavailable() {
     setStatus(BLE_OFF_MSG);
     setMsg(BLE_OFF_MSG);
+  }
+
+  function clearBleReconnect() {
+    if (bleReconnectTimer) { clearTimeout(bleReconnectTimer); bleReconnectTimer = null; }
+  }
+
+  function bleDetachChars() {
+    if (bleFrameHandlerChar && bleFrameHandler) { try { bleFrameHandlerChar.removeEventListener("characteristicvaluechanged", bleFrameHandler); } catch (e) {} }
+    if (bleInfoHandlerChar && bleInfoHandler) { try { bleInfoHandlerChar.removeEventListener("characteristicvaluechanged", bleInfoHandler); } catch (e) {} }
+    bleFrameHandler = null; bleFrameHandlerChar = null;
+    bleInfoHandler = null; bleInfoHandlerChar = null;
+  }
+
+  function invalidateDecode() {
+    decodeGen++;
+    decoding = false;
+    nextBlob = null;
+  }
+
+  // Clear all per-link BLE state and invalidate queued callbacks for the old link.
+  function bleClearLink() {
+    bleDetachChars();
+    bleCtl = null; bleBulk = null; bleInfoChar = null; bleFrameChar = null;
+    bleOn = false;
+    bleLinkGen++;
+    blePending = 0; bleBulkPending = 0;
+    bleQ = Promise.resolve(); bleBulkQ = Promise.resolve();
+    bleHoverPending = null; bleHoverBusy = false;
+    clearTimeout(bleHoverTimer); bleHoverTimer = null;
+    bleReply = { g: null, n: 0, parts: null, got: 0, len: 0 };
+    clearInterval(blePing); blePing = null;
+    fr = { id: -1, count: 0, got: 0, parts: null, done: true };
+    invalidateDecode();
+    if (clipTimer) { clearTimeout(clipTimer); clipTimer = null; }
+    clearClipAck();
+    bleFrames = 0;
+    video.hidden = false; canvas.hidden = true;
+    cancelPointer(); cancelTwoFingerDrag(); resetTouchTracking(); hoverHide(); tpShow(false);
+  }
+
+  function bleRetryDelay(n) {
+    return BLE_RETRY_DELAYS[Math.min(BLE_RETRY_DELAYS.length - 1, Math.max(0, n - 1))] || 6000;
+  }
+  function scheduleBleReconnect(reason) {
+    clearBleReconnect();
+    if (!bleWanted || !bleDev) return;
+    if (bleRetries >= BLE_MAX_RETRIES) { bleFail(reason); return; }
+    bleRetries++;
+    setStatus(reason + ". Reconnecting (" + bleRetries + "/" + BLE_MAX_RETRIES + ")");
+    var gen = bleGen;
+    bleReconnectTimer = setTimeout(function () {
+      bleReconnectTimer = null;
+      if (!bleWanted || !bleDev || gen !== bleGen) return;
+      bleConnect().catch(function () {});
+    }, bleRetryDelay(bleRetries));
+  }
+  // After sleep/wake, retry at once when the page becomes visible/focused again.
+  function bleWakeReconnect() {
+    if (!bleWanted || !bleDev || bleOn || bleCtl || !bleReconnectTimer) return;
+    clearBleReconnect();
+    bleConnect().catch(function () {});
   }
 
   function bleStart() {
@@ -591,11 +875,14 @@
     } catch (e) { bleUnavailable(); return; }
     req.then(function (dev) {
       if (!dev) return;
+      clearBleReconnect();
+      if (bleDev) { try { bleDev.removeEventListener("gattserverdisconnected", onBleGone); } catch (e) {} }
+      bleGen++;
       bleDev = dev;
       bleWanted = true; bleRetries = 0;
       setCfgMode("ble");
       dev.addEventListener("gattserverdisconnected", onBleGone);
-      return bleConnect();
+      return bleConnect().catch(function () {});
     }).catch(function (e) {
       var n = e && e.name;
       var avail = navigator.bluetooth.getAvailability ? navigator.bluetooth.getAvailability() : Promise.resolve(true);
@@ -609,34 +896,53 @@
   }
 
   function bleConnect() {
+    if (!bleWanted || !bleDev) return Promise.resolve();
+    clearBleReconnect();
     setStatus("Connecting over Bluetooth");
     setMsg("Connecting over Bluetooth");
     bleBtn.textContent = "Disconnect";
     connectBtn.disabled = true;
-    var dev = bleDev, svc;
-    return dev.gatt.connect().then(function (server) {
+    codeEl.disabled = true;
+    var dev = bleDev, gen = bleGen;
+    var stale = { stale: true };
+    return Promise.resolve().then(function () { return dev.gatt.connect(); }).then(function (server) {
+      if (dev !== bleDev || gen !== bleGen || !bleWanted) throw stale;
       return server.getPrimaryService(BLE_SERVICE);
     }).then(function (s) {
-      svc = s;
+      if (dev !== bleDev || gen !== bleGen || !bleWanted) throw stale;
       return Promise.all([s.getCharacteristic(BLE_FRAME), s.getCharacteristic(BLE_CTL), s.getCharacteristic(BLE_INFO), s.getCharacteristic(BLE_BULK).catch(function () { return null; })]);
     }).then(function (c) {
-      if (dev !== bleDev) return;
+      if (dev !== bleDev || gen !== bleGen || !bleWanted) throw stale;
+      if (bleOn || bleCtl) bleClearLink();
       bleCtl = c[1];
       bleBulk = c[3] || null;
       bleInfoChar = c[2];
-      bleHoverPending = null; bleHoverBusy = false;
-      bleQ = Promise.resolve(); blePending = 0;
-      bleBulkQ = Promise.resolve(); bleBulkPending = 0;
-      fr = { id: -1, count: 0, got: 0, parts: null, done: true };
-      c[0].addEventListener("characteristicvaluechanged", onFrameChunk);
-      c[2].addEventListener("characteristicvaluechanged", function (ev) { onPhoneJson(new TextDecoder().decode(ev.target.value)); });
+      bleFrameChar = c[0];
+      bleFrameHandler = onFrameChunk;
+      bleFrameHandlerChar = c[0];
+      c[0].addEventListener("characteristicvaluechanged", bleFrameHandler);
+      bleInfoHandler = function (ev) { onPhoneJson(new TextDecoder().decode(ev.target.value)); };
+      bleInfoHandlerChar = c[2];
+      c[2].addEventListener("characteristicvaluechanged", bleInfoHandler);
       bleOn = true;
       video.hidden = true; canvas.hidden = false;
       return c[2].startNotifications().then(function () { return c[0].startNotifications(); }).then(function () {
         return c[2].readValue().then(function (v) { onPhoneJson(new TextDecoder().decode(v)); }).catch(function () {});
       }).then(function () {
+        if (dev !== bleDev || gen !== bleGen || !bleWanted) return;
+        if (!info) {
+          bleFail("Could not read the Bluetooth info from the phone. Move closer and try again.");
+          return;
+        }
+        if (typeof info.mtu !== "number" || info.mtu < MIN_BLE_MTU) {
+          var mtu = typeof info.mtu === "number" ? info.mtu : 0;
+          bleFail("Bluetooth packet size is too small" + (mtu ? " (MTU " + mtu + ")" : "") + ". Move the Chromebook closer to the phone and try again.");
+          return;
+        }
+        clearBleReconnect();
         bleRetries = 0;
         sendCfg();
+        send({ t: "info_get" });
         setStatus(connectedStatus());
         setMsg(infoMsg("Waiting for picture"));
         var id = 0;
@@ -647,26 +953,21 @@
         refreshClipboard();
       });
     }).catch(function (e) {
-      if (dev !== bleDev) return;
-      bleFail("Bluetooth connection failed: " + (e && e.message || e));
+      if (e && e.stale) return;
+      if (dev !== bleDev || gen !== bleGen || !bleWanted) return;
+      var msg = e && e.message ? e.message : String(e);
+      if (bleOn || bleCtl || bleBulk || bleInfoChar) bleClearLink();
+      if (bleRetries < BLE_MAX_RETRIES) scheduleBleReconnect("Bluetooth connection failed: " + msg);
+      else bleFail("Bluetooth connection failed: " + msg);
     });
   }
 
   function onBleGone() {
-    bleCtl = null;
-    bleBulk = null;
-    bleInfoChar = null;
-    bleHoverPending = null; bleHoverBusy = false;
-    clearTimeout(bleHoverTimer); bleHoverTimer = null;
-    clearInterval(blePing);
     if (!bleWanted) return;
-    if (bleRetries < 3) {
-      bleRetries++;
-      setStatus("Bluetooth link lost. Reconnecting");
-      setTimeout(function () { if (bleWanted && bleDev) bleConnect(); }, 1000);
-    } else {
-      bleFail("Bluetooth link lost");
-    }
+    if (!bleCtl && !bleOn && bleReconnectTimer) return; // already waiting for a reconnect
+    clearBleReconnect();
+    bleClearLink();
+    scheduleBleReconnect("Bluetooth link lost");
   }
 
   function bleFail(text) {
@@ -676,18 +977,21 @@
   }
 
   function bleStop() {
+    clearBleReconnect();
     bleWanted = false;
+    bleGen++;
     clearInterval(blePing); clearInterval(statsTimer);
     stopRecIfAny();
-    stopAudio(); tpShow(false); hoverHide();
-    cancelPointer(); cancelSendPending(); cancelTwoFingerDrag();
-    clearTimeout(bleHoverTimer); bleHoverTimer = null; bleHoverPending = null; bleHoverBusy = false;
-    var d = bleDev; bleDev = null; bleCtl = null; bleBulk = null; bleInfoChar = null;
+    stopAudio(true); tpShow(false); hoverHide();
+    cancelPointer(); cancelTwoFingerDrag(); resetTouchTracking();
+    resetSessionUi();
+    bleClearLink();
+    clearBleReconnect();
+    var d = bleDev; bleDev = null;
     if (d) { try { d.removeEventListener("gattserverdisconnected", onBleGone); if (d.gatt.connected) d.gatt.disconnect(); } catch (e) {} }
-    bleOn = false;
-    canvas.hidden = true; video.hidden = false;
     bleBtn.textContent = "Bluetooth";
     connectBtn.disabled = false;
+    codeEl.disabled = false;
     statsEl.textContent = ""; rtt = null;
   }
 
@@ -696,63 +1000,197 @@
     bleStart();
   };
 
+  // A failed control write is never swallowed: cancel local drag/hover state, tell the user
+  // and resync the link (reconnect loop).
+  function bleOnCtlWriteError(e) {
+    if (!bleWanted) return;
+    var msg = e && e.message ? e.message : String(e || "error");
+    bleClearLink();
+    setStatus("Bluetooth control write failed (" + msg + "). Reconnecting");
+    scheduleBleReconnect("Bluetooth control write failed");
+  }
+
+  // A write larger than the negotiated ATT payload uses an acknowledged long/prepared write
+  // (writeValue), so the phone's prepared-write path gets the full JSON; small writes stay fast.
+  function bleCtlPayloadMax() {
+    var m = (info && typeof info.mtu === "number" && info.mtu > 0) ? info.mtu : 247;
+    return Math.max(20, m - 3);
+  }
+  function bleWriteChar(c, data) {
+    if (data.byteLength > bleCtlPayloadMax() && c.writeValue) return c.writeValue(data);
+    if (c.writeValueWithoutResponse) return c.writeValueWithoutResponse(data);
+    return c.writeValue(data);
+  }
+
   // Writes are serialized; queued moves are dropped when the link falls behind, and hover
   // positions coalesce to the newest point only so the phone pointer never lags behind the mouse.
   function bleWriteCtl(o) {
     var c = bleCtl;
-    if (!c) return;
-    var data = new TextEncoder().encode(JSON.stringify(o));
+    if (!c || !bleOn) { setStatus("Bluetooth is not connected"); return; }
+    if (o.t !== "move" && o.t !== "hover" && blePending >= MAX_BLE_CTL_QUEUE) {
+      cancelPointer(); cancelTwoFingerDrag();
+      setStatus("Bluetooth is busy: input was not sent. Wait a moment and try again.");
+      return;
+    }
+    var data;
+    try { data = new TextEncoder().encode(JSON.stringify(o)); } catch (e) { return; }
+    var gen = bleGen, lgen = bleLinkGen;
     blePending++;
     bleQ = bleQ.then(function () {
-      if (c !== bleCtl) return;
-      var w = c.writeValueWithoutResponse ? c.writeValueWithoutResponse(data) : c.writeValue(data);
-      return w;
-    }).catch(function () {}).then(function () { blePending--; });
+      if (gen !== bleGen || lgen !== bleLinkGen || c !== bleCtl || !bleOn) return;
+      return bleWriteChar(c, data);
+    }).catch(function (e) {
+      if (gen === bleGen && lgen === bleLinkGen) bleOnCtlWriteError(e);
+    }).then(function () {
+      if (lgen === bleLinkGen) blePending = Math.max(0, blePending - 1);
+    });
   }
   function bleFlushHover() {
     bleHoverTimer = null;
-    if (!bleCtl || !bleHoverPending) return;
+    if (!bleCtl || !bleOn || !bleHoverPending) return;
     if (bleHoverBusy || blePending > 2) { bleHoverTimer = setTimeout(bleFlushHover, 12); return; }
     var o = bleHoverPending; bleHoverPending = null;
-    var c = bleCtl;
+    var c = bleCtl, gen = bleGen, lgen = bleLinkGen;
     var data = new TextEncoder().encode(JSON.stringify(o));
     bleHoverBusy = true;
     blePending++;
     bleQ = bleQ.then(function () {
-      if (c !== bleCtl) return;
-      var w = c.writeValueWithoutResponse ? c.writeValueWithoutResponse(data) : c.writeValue(data);
-      return w;
-    }).catch(function () {}).then(function () {
-      blePending--;
+      if (gen !== bleGen || lgen !== bleLinkGen || c !== bleCtl || !bleOn) return;
+      return bleWriteChar(c, data);
+    }).catch(function (e) {
+      if (gen === bleGen && lgen === bleLinkGen) bleOnCtlWriteError(e);
+    }).then(function () {
+      if (lgen !== bleLinkGen) return;
+      blePending = Math.max(0, blePending - 1);
       bleHoverBusy = false;
-      if (bleHoverPending && bleCtl) bleFlushHover();
+      if (bleHoverPending && bleCtl && bleOn) bleFlushHover();
     });
   }
   function bleSend(o) {
-    if (!bleCtl) return;
+    if (!bleCtl || !bleOn) return;
     if (o.t === "hover") {
       bleHoverPending = o; // newest point only
       if (!bleHoverTimer && !bleHoverBusy) bleHoverTimer = setTimeout(bleFlushHover, 0);
       return;
     }
-    if (o.t === "move" && blePending > 2) return;
+    if (o.t === "move" && (blePending > 2 || bleHoverBusy)) return;
     bleWriteCtl(o);
   }
 
-  // Same as bleSend but returns a promise, so file chunks go one at a time.
-  // File data uses the BULK characteristic when the phone has one, with its own queue,
-  // so control messages (taps, typing, hover) never wait behind file chunks.
+  // A write that must arrive: uses writeValue (with response) so the promise only resolves when
+  // the phone acknowledged the write. BULK is used when present, CTL otherwise; each has its
+  // own serialized queue so GATT never has two operations in flight.
+  function bleReliableWrite(data, gen, lgen) {
+    var useBulk = !!bleBulk;
+    var c = useBulk ? bleBulk : bleCtl;
+    if (!c || !bleOn) return Promise.reject(new Error("Bluetooth is not connected"));
+    var run = function () {
+      if (gen !== bleGen || lgen !== bleLinkGen || !bleOn) return Promise.reject(new Error("Bluetooth link closed"));
+      var cur = useBulk ? (bleBulk || bleCtl) : bleCtl;
+      if (c !== cur) return Promise.reject(new Error("Bluetooth link closed"));
+      var w = c.writeValue ? c.writeValue(data) : c.writeValueWithoutResponse(data);
+      return Promise.resolve(w);
+    };
+    if (useBulk) {
+      var p = bleBulkQ.then(run, run);
+      bleBulkQ = p.then(function () {}, function () {});
+      return p;
+    }
+    var p2 = bleQ.then(run, run);
+    bleQ = p2.then(function () {}, function () {});
+    return p2;
+  }
+
+  // File chunks: one at a time; reject on any write failure or link close.
   function bleSendWait(o) {
-    var c = bleBulk || bleCtl;
-    if (!c) return Promise.resolve();
-    var data = new TextEncoder().encode(JSON.stringify(o));
-    bleBulkPending++;
-    var p = bleBulkQ.then(function () {
-      if (c !== (bleBulk || bleCtl)) return;
-      return c.writeValueWithoutResponse ? c.writeValueWithoutResponse(data) : c.writeValue(data);
-    }).catch(function () {}).then(function () { bleBulkPending--; });
-    bleBulkQ = p;
-    return p;
+    var gen = bleGen, lgen = bleLinkGen;
+    var data;
+    try { data = new TextEncoder().encode(JSON.stringify(o)); } catch (e) { return Promise.reject(e); }
+    return bleReliableWrite(data, gen, lgen).catch(function (e) {
+      if (gen === bleGen && lgen === bleLinkGen) bleOnCtlWriteError(e);
+      throw e;
+    });
+  }
+
+  function bleChunkLimit() {
+    var mtu = (info && info.mtu) || 247;
+    // Every text_part envelope must fit the negotiated ATT payload (audit H4/M9). BLE is
+    // refused below MIN_BLE_MTU, so this is always a usable size.
+    return Math.max(20, Math.min(mtu - 3, 500));
+  }
+
+  var bleEnc = new TextEncoder();
+  function bleUtf8Len(s) { return bleEnc.encode(s).length; }
+
+  /** Split long text into text_part envelopes plus a final text_end (handled by BleServer). */
+  function buildBleTextChunks(typ, id, s, limit, gid) {
+    var probe = '{"t":"text_part","g":' + JSON.stringify(gid) + ',"typ":' + JSON.stringify(typ) +
+      (id ? ',"id":' + JSON.stringify(id) : "") + ',"i":000000,"n":000000,"s":""}';
+    var overhead = bleUtf8Len(probe);
+    if (overhead + 8 > limit) return null;
+    var budget = limit - overhead;
+    var chunks = [];
+    var pos = 0;
+    while (pos < s.length) {
+      var lo = 1, hi = s.length - pos, best = 0;
+      while (lo <= hi) {
+        var mid = (lo + hi) >> 1;
+        var end = pos + mid;
+        if (end < s.length && end > pos) {
+          var cc = s.charCodeAt(end - 1);
+          if (cc >= 0xD800 && cc <= 0xDBFF) end--; // never split a surrogate pair
+        }
+        if (end <= pos) { lo = mid + 1; continue; }
+        var len = bleUtf8Len(JSON.stringify(s.slice(pos, end))) - 2; // escaped bytes inside quotes
+        if (len <= budget) { best = end; lo = mid + 1; } else hi = mid - 1;
+      }
+      if (!best || best <= pos) return null;
+      chunks.push(s.slice(pos, best));
+      pos = best;
+      if (chunks.length > 2048) return null;
+    }
+    if (!chunks.length) chunks.push("");
+    var n = chunks.length;
+    var out = [];
+    for (var i = 0; i < n; i++) {
+      var env = { t: "text_part", g: gid, typ: typ, i: i, n: n, s: chunks[i] };
+      if (id) env.id = id;
+      out.push(env);
+    }
+    out.push({ t: "text_end", g: gid });
+    return out;
+  }
+
+  /**
+   * Send a text/clip/send message over BLE. Small messages go as one acknowledged write;
+   * long ones are chunked into text_part + text_end and every chunk must succeed before this
+   * resolves, so the caller never sends {t:"send"} before the text reached the phone.
+   */
+  function bleWriteTextEnvelope(o) {
+    if (!bleOn || !bleCtl) return Promise.reject(new Error("Bluetooth is not connected"));
+    var gen = bleGen, lgen = bleLinkGen;
+    var json;
+    try { json = JSON.stringify(o); } catch (e) { return Promise.reject(e); }
+    var limit = bleChunkLimit();
+    var bytes = bleEnc.encode(json);
+    var resync = function (e) {
+      if (gen === bleGen && lgen === bleLinkGen) bleOnCtlWriteError(e);
+      throw e;
+    };
+    if (bytes.length <= limit) return bleReliableWrite(bytes, gen, lgen).catch(resync);
+    if (o.t !== "send" && o.t !== "text" && o.t !== "clip") return Promise.reject(new Error("Message is too large for Bluetooth"));
+    var s = typeof o.s === "string" ? o.s : "";
+    var gid = rand(8);
+    var msgs = buildBleTextChunks(o.t, o.id != null ? String(o.id) : "", s, limit, gid);
+    if (!msgs) return Promise.reject(new Error("The Bluetooth packet size is too small for this text"));
+    var p = Promise.resolve();
+    msgs.forEach(function (m) {
+      p = p.then(function () {
+        if (gen !== bleGen || lgen !== bleLinkGen) throw new Error("Bluetooth link closed");
+        return bleReliableWrite(bleEnc.encode(JSON.stringify(m)), gen, lgen);
+      });
+    });
+    return p.catch(resync);
   }
 
   // Chunk: frameId u16, chunkIdx u16, chunkCount u16 (little endian), then JPEG bytes.
@@ -776,8 +1214,9 @@
   function showBlob(blob) {
     if (decoding) { nextBlob = blob; return; } // keep only the newest
     decoding = true;
+    var gen = decodeGen;
     createImageBitmap(blob).then(function (bmp) {
-      if (bleOn) {
+      if (gen === decodeGen && bleOn) {
         if (canvas.width !== bmp.width || canvas.height !== bmp.height) { canvas.width = bmp.width; canvas.height = bmp.height; }
         ctx2d = ctx2d || canvas.getContext("2d");
         ctx2d.drawImage(bmp, 0, 0);
@@ -787,6 +1226,7 @@
       }
       if (bmp.close) bmp.close();
     }).catch(function () {}).then(function () {
+      if (gen !== decodeGen) return; // link stopped/reconnected: drop this old decode
       decoding = false;
       if (nextBlob) { var b = nextBlob; nextBlob = null; showBlob(b); }
     });
@@ -810,8 +1250,8 @@
     wifi: { long: 1080, q: 70, fps: 30, auto: false, od: false }
   };
   var LONGS = [240, 360, 480, 640, 720, 960, 1080];
-  var cfgMode = "ble";
-  try { if (localStorage.getItem("mp_mode") === "wifi") cfgMode = "wifi"; } catch (e) {}
+  var cfgMode = "wifi";
+  try { if (localStorage.getItem("mp_mode") === "ble") cfgMode = "ble"; } catch (e) {}
   var sLong = $("sLong"), sQ = $("sQ"), sFps = $("sFps"), sAuto = $("sAuto"), sOd = $("sOd"), sAudio = $("sAudio");
   var audioPref = false, audioOn = false, audioCtx = null, audioNext = 0;
   try { audioPref = localStorage.getItem("mp_audio") === "1"; } catch (e) {}
@@ -820,7 +1260,7 @@
   function loadCfg(mode) {
     var d = CFG_DEFAULTS[mode], c = null;
     try { c = JSON.parse(localStorage.getItem("mp_cfg_" + mode) || "null"); } catch (e) {}
-    if (!c || typeof c !== "object") c = {};
+    if (!c || typeof c !== "object" || Array.isArray(c)) c = {};
     var long = clampInt(c.long, 240, 1080, d.long);
     if (LONGS.indexOf(long) < 0) long = d.long;
     return {
@@ -848,7 +1288,7 @@
   }
   function sendCfg() {
     var c = loadCfg(bleOn ? "ble" : "wifi");
-    send({ t: "cfg", long: c.long, q: c.q, fps: c.fps, auto: c.auto, od: c.od });
+    send({ t: "cfg", long: c.long, q: c.q, fps: c.fps, auto: c.auto, od: c.od, relay: relayForPhone() });
     send({ t: "touches", on: showTouches }); // phone turns Android "Show taps" on or off
   }
   function sendAudioState() {
@@ -875,6 +1315,25 @@
   Array.prototype.forEach.call(document.querySelectorAll(".overlay .close"), function (b) {
     b.onclick = function () { $(b.getAttribute("data-close")).hidden = true; };
   });
+  $("signOut").onclick = function () {
+    var b = $("signOut"), n = $("signOutNote");
+    if (b.disabled) return;
+    b.disabled = true;
+    if (n) n.textContent = "Signing out...";
+    function fail() {
+      b.disabled = false;
+      if (n) n.textContent = "Could not sign out. Check the connection and try again.";
+    }
+    try {
+      // Same-origin POST: the Worker clears the trusted device cookie, then the page reloads to the login gate.
+      fetch("/api/logout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        credentials: "same-origin"
+      }).then(function () { location.reload(); }, fail);
+    } catch (e) { fail(); }
+  };
   sAudio.addEventListener("change", function () {
     audioPref = sAudio.checked;
     try { localStorage.setItem("mp_audio", audioPref ? "1" : "0"); } catch (e) {}
@@ -896,7 +1355,23 @@
       if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(function () {});
     } catch (e) {}
   }
-  function stopAudio() { audioOn = false; audioNext = 0; }
+  var audioSources = [];
+  function stopAudio(closeCtx) {
+    audioOn = false; audioNext = 0;
+    for (var i = 0; i < audioSources.length; i++) {
+      try { audioSources[i].stop(); } catch (e) {}
+      try { audioSources[i].disconnect(); } catch (e) {}
+    }
+    audioSources = [];
+    if (audioCtx) {
+      if (closeCtx) {
+        var c = audioCtx; audioCtx = null;
+        try { c.close(); } catch (e) {}
+      } else if (audioCtx.state === "running" && audioCtx.suspend) {
+        try { audioCtx.suspend(); } catch (e) {}
+      }
+    }
+  }
   function onPhoneBinary(u8) {
     if (!u8 || u8.length < 3 || u8[0] !== 1) return; // 1 = PCM16 mono 16 kHz
     if (!audioOn) return;
@@ -914,6 +1389,12 @@
       var now = audioCtx.currentTime;
       // Small jitter buffer; if the page stalled, do not build a long delay.
       if (audioNext < now + 0.03 || audioNext > now + 0.5) audioNext = now + 0.08;
+      audioSources.push(src);
+      src.onended = function () {
+        try { src.disconnect(); } catch (e) {}
+        var idx = audioSources.indexOf(src);
+        if (idx >= 0) audioSources.splice(idx, 1);
+      };
       src.start(audioNext);
       audioNext += buf.duration;
     } catch (e) {}
@@ -923,11 +1404,37 @@
 
   // ---------------- phone clipboard panel ----------------
 
-  var clipBox = $("clipBox"), clipNote = $("clipNote");
+  var clipBox = $("clipBox"), clipNote = $("clipNote"), clipSeq = 0, clipAck = null, clipSendSeq = 0;
+  function clearClipAck() {
+    if (clipAck) {
+      if (clipAck.timer) clearTimeout(clipAck.timer);
+      clipAck = null;
+    }
+  }
+  function waitClipAck(ms) {
+    clearClipAck();
+    var seq = ++clipSendSeq;
+    var ack = { seq: seq, timer: null };
+    ack.timer = setTimeout(function () {
+      if (clipAck !== ack) return;
+      clipAck = null;
+      setStatus("No reply from the phone. Open Mirror Pro on the phone and try again.");
+      if (clipNote) clipNote.textContent = "No reply from the phone";
+    }, ms);
+    clipAck = ack;
+  }
   function refreshClipboard() {
     if (!linkOpen()) { clipNote.textContent = "Connect first"; return; }
+    if (clipTimer) { clearTimeout(clipTimer); clipTimer = null; }
+    var seq = ++clipSeq;
+    var wasBle = bleOn;
     send({ t: "clip_get" });
     clipNote.textContent = "Reading the phone clipboard...";
+    clipTimer = setTimeout(function () {
+      clipTimer = null;
+      if (seq !== clipSeq) return;
+      clipNote.textContent = "No reply from the phone. Open Mirror Pro on the phone, then tap Refresh again.";
+    }, wasBle ? 4000 : 8000);
   }
   $("clipRefresh").onclick = refreshClipboard;
   $("clipTo").onclick = function () {
@@ -935,8 +1442,32 @@
     if (!navigator.clipboard || !navigator.clipboard.readText) { setStatus("Clipboard read is not available in this browser"); return; }
     navigator.clipboard.readText().then(function (s) {
       if (!s) { setStatus("The Chromebook clipboard is empty"); return; }
-      send({ t: "clip", s: s });
-      setStatus("Sent the Chromebook clipboard to the phone");
+      if (bleOn) {
+        // Audit H4: wait for the phone's clip_ok after every chunk write is acknowledged;
+        // a failed write aborts at once and never reports success. Arm the ack before the
+        // writes so a fast clip_ok cannot arrive before the waiter exists.
+        waitClipAck(5000);
+        setStatus("Sending the Chromebook clipboard to the phone...");
+        bleWriteTextEnvelope({ t: "clip", s: s }).then(function () {
+          if (!bleOn || !linkOpen()) {
+            clearClipAck();
+            setStatus("The Bluetooth link closed before the phone confirmed the clipboard");
+            return;
+          }
+          if (clipAck) setStatus("Waiting for the phone to set the clipboard...");
+        }).catch(function (e) {
+          clearClipAck();
+          setStatus("Could not send the clipboard to the phone: " + (e && e.message ? e.message : "write failed"));
+        });
+      } else {
+        send({ t: "clip", s: s });
+        if (info && info.proto === 2) {
+          waitClipAck(6000);
+          setStatus("Waiting for the phone to set the clipboard...");
+        } else {
+          setStatus("Sent the Chromebook clipboard to the phone");
+        }
+      }
     }).catch(function () { setStatus("Allow clipboard access in the browser"); });
   };
   $("clipCopy").onclick = function () {
@@ -947,14 +1478,27 @@
     } else clipFallback(s);
   };
   function clipFallback(s) {
-    var ok = false;
-    try { clipBox.focus(); clipBox.select(); ok = document.execCommand("copy"); } catch (e) {}
+    var ta = null, ok = false;
+    try {
+      // Temporary off-screen textarea: copies the exact text (newlines kept) without touching the Type box.
+      ta = document.createElement("textarea");
+      ta.value = s;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed"; ta.style.left = "-9999px"; ta.style.top = "0";
+      document.body.appendChild(ta);
+      ta.focus(); ta.select();
+      try { ta.setSelectionRange(0, s.length); } catch (e) {}
+      ok = document.execCommand("copy");
+    } catch (e) {}
+    try { if (ta && ta.parentNode) ta.parentNode.removeChild(ta); } catch (e) {}
     if (ok) { clipNote.textContent = "Copied to the Chromebook clipboard"; return; }
-    textEl.value = s;
-    clipNote.textContent = "Copy is blocked here. The text is in the Type box: press Ctrl+C.";
+    try { clipBox.focus(); clipBox.select(); } catch (e) {}
+    clipNote.textContent = "Copy is blocked here. Select the text in the Phone clipboard box and press Ctrl+C.";
   }
   function onPhoneClip(m) {
-    if (m.ok && m.s) {
+    if (clipTimer) { clearTimeout(clipTimer); clipTimer = null; }
+    clipSeq++;
+    if (m.ok && typeof m.s === "string" && m.s) {
       clipBox.value = m.s;
       clipNote.textContent = "Updated from the phone";
       setStatus("Phone clipboard read");
@@ -973,16 +1517,43 @@
     for (var i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
     return btoa(s);
   }
+  function cancelFileTransfer() {
+    if (!fileXfer) return;
+    var x = fileXfer;
+    fileXfer = null;
+    x.cancelled = true;
+    if (x.doneTimer) { clearTimeout(x.doneTimer); x.doneTimer = null; }
+  }
+  function onFileDone(m) {
+    var id = typeof m.id === "string" ? m.id : "";
+    if (!fileXfer || !id || id !== fileXfer.id) return; // unknown/stale reply: ignore
+    var x = fileXfer;
+    if (x.doneTimer) { clearTimeout(x.doneTimer); x.doneTimer = null; }
+    x.cancelled = true;
+    fileXfer = null;
+    if (m.ok === true) {
+      var name = typeof m.name === "string" && m.name ? m.name : x.name;
+      setStatus("Saved to the phone's Downloads: " + name);
+    } else {
+      setStatus("File failed: " + (typeof m.err === "string" && m.err ? m.err : "error"));
+    }
+  }
   // Big messages (file header, chunks, file_end) go on the bulk channel so control stays fast.
+  // Rejects instead of pretending success when the channel closes or a write fails.
   function sendWait(o) {
     if (bleOn) return bleSendWait(o);
-    return new Promise(function (resolve) {
+    return new Promise(function (resolve, reject) {
+      var tries = 0;
       (function go() {
+        if (!linkOpen()) { reject(new Error("the link closed")); return; }
         var c = dcBulk && dcBulk.readyState === "open" ? dcBulk : (dc && dc.readyState === "open" ? dc : null);
-        if (!c) { resolve(); return; }
-        if (c.bufferedAmount > 512 * 1024) { setTimeout(go, 40); return; }
-        try { c.send(JSON.stringify(o)); } catch (e) {}
-        resolve();
+        if (!c) { reject(new Error("the link closed")); return; }
+        if (c.bufferedAmount > 512 * 1024) {
+          if (++tries > 500) { reject(new Error("the link is stalled")); return; }
+          setTimeout(go, 40);
+          return;
+        }
+        try { c.send(JSON.stringify(o)); resolve(); } catch (e) { reject(e); }
       })();
     });
   }
@@ -994,12 +1565,15 @@
   }
   function sendFile(file) {
     if (!linkOpen()) { setStatus("Connect first"); return; }
+    if (fileXfer) { setStatus("A file is still sending. Wait for it to finish."); return; }
     var maxFile = bleOn ? 2 * 1024 * 1024 : 64 * 1024 * 1024;
     if (file.size > maxFile) {
       setStatus("File too large for " + (bleOn ? "Bluetooth" : "Wi-Fi") + " (max " + Math.round(maxFile / 1048576) + " MB)");
       return;
     }
+    var myBle = bleOn;
     function begin() {
+      if (!linkOpen()) { setStatus("File failed: the link closed"); return; }
       var chunk = bleOn ? bleFileChunkSize() : 16384;
       if (chunk < 8) { setStatus("This Bluetooth link has too small a packet size for files"); return; }
       var id = rand(8);
@@ -1009,21 +1583,47 @@
         var bytes = new Uint8Array(reader.result);
         var total = Math.ceil(bytes.length / chunk);
         var i = 0;
+        var gen = bleOn ? bleGen : 0;
+        var x = { id: id, name: file.name, cancelled: false, doneTimer: null };
+        fileXfer = x;
+        function alive() {
+          return !x.cancelled && fileXfer === x && linkOpen() && (!myBle || (bleOn && gen === bleGen));
+        }
+        function fail(msg) {
+          if (fileXfer !== x) return;
+          if (x.doneTimer) { clearTimeout(x.doneTimer); x.doneTimer = null; }
+          x.cancelled = true;
+          fileXfer = null;
+          setStatus("File failed: " + msg);
+        }
         setStatus("Sending " + file.name + " 0%" + (bleOn ? " (Bluetooth is slow)" : ""));
-        sendWait({ t: "file", id: id, name: file.name, mime: file.type || "application/octet-stream", size: bytes.length });
-        (function next() {
-          if (i >= total) {
-            sendWait({ t: "file_end", id: id }).then(function () { setStatus("File sent: " + file.name + " (saving on the phone)"); });
-            return;
-          }
-          var part = bytes.subarray(i * chunk, Math.min(bytes.length, (i + 1) * chunk));
-          var o = { t: "file_chunk", id: id, i: i, n: total, d: b64encode(part) };
-          i++;
-          sendWait(o).then(function () {
-            if (i % 8 === 0 || i === total) setStatus("Sending " + file.name + " " + Math.round(i * 100 / total) + "%");
-            next();
-          });
-        })();
+        sendWait({ t: "file", id: id, name: file.name, mime: file.type || "application/octet-stream", size: bytes.length })
+          .then(function () {
+            if (!alive()) { if (!x.cancelled && fileXfer === x) fail("the link closed"); return Promise.resolve(); }
+            return (function next() {
+              if (!alive()) { if (!x.cancelled && fileXfer === x) fail("the link closed"); return Promise.resolve(); }
+              if (i >= total) {
+                return sendWait({ t: "file_end", id: id }).then(function () {
+                  if (!alive()) { if (!x.cancelled && fileXfer === x) fail("the link closed"); return; }
+                  setStatus("Uploaded " + file.name + ". Waiting for the phone to save it...");
+                  x.doneTimer = setTimeout(function () {
+                    if (fileXfer !== x) return;
+                    x.doneTimer = null;
+                    fail("the phone did not confirm it saved the file");
+                  }, 15000);
+                });
+              }
+              var part = bytes.subarray(i * chunk, Math.min(bytes.length, (i + 1) * chunk));
+              var o = { t: "file_chunk", id: id, i: i, n: total, d: b64encode(part) };
+              i++;
+              return sendWait(o).then(function () {
+                if (!alive()) { if (!x.cancelled && fileXfer === x) fail("the link closed"); return; }
+                if (i % 8 === 0 || i === total) setStatus("Sending " + file.name + " " + Math.round(i * 100 / total) + "%");
+                return next();
+              });
+            })();
+          })
+          .catch(function (e) { fail(e && e.message || "write failed"); });
       };
       reader.readAsArrayBuffer(file);
     }
@@ -1062,8 +1662,14 @@
     fitScreen();
   });
 
-  var rec = null, recChunks = [], recTimer = null;
+  // Recording state. Each recording owns its own chunks and recorder reference, so a new
+  // recording started while the old recorder is still stopping is never corrupted.
+  var rec = null; // { mr, chunks, stopping }
+  function resetRecButton() {
+    var b = $("rec"); if (b) { b.disabled = false; b.textContent = "Rec"; }
+  }
   function recStart() {
+    if (rec) return;
     if (!window.MediaRecorder) { setStatus("Recording is not supported in this browser"); return; }
     var stream = null;
     if (bleOn) {
@@ -1076,43 +1682,59 @@
     var types = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm", "video/mp4"];
     var mime = "";
     for (var i = 0; i < types.length; i++) { if (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(types[i])) { mime = types[i]; break; } }
-    try { rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
-    catch (e) { rec = null; setStatus("Could not start recording: " + (e && e.message || e)); return; }
-    recChunks = [];
-    rec.ondataavailable = function (ev) { if (ev.data && ev.data.size) recChunks.push(ev.data); };
-    rec.onstop = function () {
-      var blob = new Blob(recChunks, { type: (rec && rec.mimeType) || "video/webm" });
+    var mr = null;
+    try { mr = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
+    catch (e) { setStatus("Could not start recording: " + (e && e.message || e)); return; }
+    var local = { mr: mr, chunks: [], stopping: false };
+    rec = local;
+    mr.ondataavailable = function (ev) { if (ev.data && ev.data.size) local.chunks.push(ev.data); };
+    mr.onstop = function () {
+      var blob = new Blob(local.chunks, { type: mr.mimeType || "video/webm" });
       var url = URL.createObjectURL(blob);
       var a = document.createElement("a");
       a.href = url;
       a.download = "mirrorpro-" + new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19) + (blob.type.indexOf("mp4") >= 0 ? ".mp4" : ".webm");
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
-      setStatus("Recording saved (" + Math.round(blob.size / 1024) + " KB)");
-      rec = null; recChunks = [];
-      $("rec").textContent = "Rec";
+      if (rec === local) {
+        rec = null;
+        resetRecButton();
+        setStatus("Recording saved (" + Math.round(blob.size / 1024) + " KB)");
+      }
     };
-    rec.start(1000);
-    $("rec").textContent = "Stop rec";
+    mr.start(1000);
+    var rb = $("rec"); if (rb) { rb.disabled = false; rb.textContent = "Stop rec"; }
     setStatus("Recording the picture (no sound)");
   }
   function stopRecIfAny() {
     if (!rec) return;
-    if (rec.state !== "inactive") {
-      // onstop saves the file; leave rec and recChunks alone until it runs.
-      try { rec.stop(); } catch (e) { rec = null; recChunks = []; $("rec").textContent = "Rec"; }
+    var local = rec;
+    if (local.mr.state !== "inactive") {
+      if (local.stopping) return;
+      local.stopping = true;
+      var b = $("rec"); if (b && rec === local) { b.disabled = true; b.textContent = "Stopping..."; }
+      try { local.mr.stop(); } catch (e) {
+        if (rec === local) { rec = null; resetRecButton(); }
+      }
     } else {
-      rec = null; recChunks = []; $("rec").textContent = "Rec";
+      if (rec === local) rec = null;
+      resetRecButton();
     }
   }
-  $("rec").onclick = function () { if (rec) stopRecIfAny(); else recStart(); };
+  $("rec").onclick = function () { if (rec) { if (!rec.stopping) stopRecIfAny(); } else recStart(); };
 
   // ---------------- QR scan (Chromebook camera) ----------------
 
-  var qrStream = null, qrTimer = null;
+  var qrStream = null, qrTimer = null, qrGen = 0;
   function qrStop() {
+    qrGen++;
     clearInterval(qrTimer); qrTimer = null;
     if (qrStream) { try { qrStream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {} qrStream = null; }
+    var qv = $("qrVideo");
+    if (qv) {
+      try { qv.pause(); } catch (e) {}
+      try { qv.srcObject = null; } catch (e) {}
+    }
     $("qrBox").hidden = true;
   }
   function qrCodeFromText(text) {
@@ -1121,8 +1743,11 @@
   }
   $("qrCancel").onclick = qrStop;
   $("scanQr").onclick = function () {
+    qrStop();
+    var gen = ++qrGen;
     var videoEl = $("qrVideo");
     navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } }).then(function (stream) {
+      if (gen !== qrGen) { try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {} return; }
       qrStream = stream;
       videoEl.srcObject = stream;
       videoEl.play().catch(function () {});
@@ -1132,8 +1757,9 @@
       if (!BD) { $("qrMsg").textContent = "This browser cannot decode QR codes. Open the link in the QR instead."; return; }
       var det = new BD({ formats: ["qr_code"] });
       qrTimer = setInterval(function () {
-        if (!qrStream) return;
+        if (!qrStream || gen !== qrGen) return;
         det.detect(videoEl).then(function (codes) {
+          if (gen !== qrGen) return;
           if (!codes || !codes.length) return;
           var c = qrCodeFromText(codes[0].rawValue);
           if (!c) return;
@@ -1207,34 +1833,45 @@
   // appears in the mirrored picture and the phone keeps showing its normal home screen or app.
   // The whole phone screen is the touch surface. This page only turns the mode on or off.
 
-  var tpBadge = $("tpBadge");
+  var tpBadge = $("tpBadge"), tpNotice = $("tpNotice"), tpNoticeTimer = null;
   var tpOn = false;
+  function showTpNotice() {
+    if (!tpOn || !tpNotice) return;
+    tpNotice.hidden = false;
+    if (tpNoticeTimer) clearTimeout(tpNoticeTimer);
+    tpNoticeTimer = setTimeout(function () { tpNoticeTimer = null; if (tpNotice) tpNotice.hidden = true; }, 2800);
+  }
+  function hideTpNotice() {
+    if (tpNoticeTimer) { clearTimeout(tpNoticeTimer); tpNoticeTimer = null; }
+    if (tpNotice) tpNotice.hidden = true;
+  }
   function setModeUi() {
     $("modeTouch").className = "mode" + (tpOn ? "" : " on");
     $("modePad").className = "mode" + (tpOn ? " on" : "");
     if (tpOn) hoverHide();
   }
   function cancelTouchDragsForMode() {
-    if (ptr) {
-      if (ptr.mode === "drag") send({ t: "up", x: r4(ptr.start.x), y: r4(ptr.start.y) });
-      clearTimeout(ptr.timer);
-      if (ptr.raf) cancelAnimationFrame(ptr.raf);
-      ptr = null;
-    }
+    cancelPointer(); // sends move+up at the latest point when a drag is active
     if (twoFinger) endTwoFingerDrag(true);
+    touchPos = {}; activeTouches = []; ignoreTouches = {};
     touchEnd();
   }
   function tpShow(on) {
     tpOn = !!on;
     tpBadge.hidden = !tpOn;
-    if (tpOn) cancelTouchDragsForMode();
+    if (tpOn) cancelTouchDragsForMode(); else hideTpNotice();
     setModeUi();
     if (tpOn) hoverHide();
   }
   $("modePad").onclick = function () {
     if (!linkOpen()) { setStatus("Connect first"); return; }
-    send({ t: "tp_open" });
-    setStatus("Turning on Trackpad mode on the phone");
+    if (tpOn) {
+      send({ t: "tp_close" });
+      setStatus("Turning off Trackpad mode");
+    } else {
+      send({ t: "tp_open" });
+      setStatus("Turning on Trackpad mode on the phone");
+    }
   };
   $("modeTouch").onclick = function () {
     if (tpOn && linkOpen()) send({ t: "tp_close" });
@@ -1247,8 +1884,8 @@
   function norm(clientX, clientY) {
     var v = bleOn ? canvas : video;
     var r = v.getBoundingClientRect();
-    var vw = (bleOn ? (canvas.width > 1 && canvas.width) : video.videoWidth) || (info && info.w) || r.width;
-    var vh = (bleOn ? (canvas.height > 1 && canvas.height) : video.videoHeight) || (info && info.h) || r.height;
+    var vw = (bleOn ? (bleFrames > 0 && canvas.width > 1 && canvas.height > 1 ? canvas.width : 0) : video.videoWidth) || (info && info.w) || r.width;
+    var vh = (bleOn ? (bleFrames > 0 && canvas.width > 1 && canvas.height > 1 ? canvas.height : 0) : video.videoHeight) || (info && info.h) || r.height;
     var s = Math.min(r.width / vw, r.height / vh);
     var pw = vw * s, ph = vh * s;
     var ox = r.left + (r.width - pw) / 2, oy = r.top + (r.height - ph) / 2;
@@ -1258,8 +1895,8 @@
   function pictureBox() {
     var v = bleOn ? canvas : video;
     var r = v.getBoundingClientRect();
-    var vw = (bleOn ? (canvas.width > 1 && canvas.width) : video.videoWidth) || (info && info.w) || r.width;
-    var vh = (bleOn ? (canvas.height > 1 && canvas.height) : video.videoHeight) || (info && info.h) || r.height;
+    var vw = (bleOn ? (bleFrames > 0 && canvas.width > 1 && canvas.height > 1 ? canvas.width : 0) : video.videoWidth) || (info && info.w) || r.width;
+    var vh = (bleOn ? (bleFrames > 0 && canvas.width > 1 && canvas.height > 1 ? canvas.height : 0) : video.videoHeight) || (info && info.h) || r.height;
     var s = Math.min(r.width / vw, r.height / vh);
     var pw = vw * s, ph = vh * s;
     return { ox: r.left + (r.width - pw) / 2, oy: r.top + (r.height - ph) / 2, pw: pw, ph: ph };
@@ -1272,7 +1909,12 @@
 
   // Touch mode single pointer: click = tap, hold = long press, drag = swipe/drag.
   // Drag moves are coalesced to one message per animation frame (newest position only).
-  var ptr = null; // { id, sx, sy, start, mode: "pending"|"long"|"drag", timer, pendingMove, raf }
+  // Touchscreens also support two-finger drag (second finger turns the gesture into a drag).
+  var ptr = null; // { id, pointerType, sx, sy, start, last, mode: "pending"|"long"|"drag", timer, pendingMove, raf }
+  var touchPos = {}; // active touch pointerId -> client position
+  var activeTouches = []; // active touch pointer ids in down order
+  var ignoreTouches = {}; // leftover touch ids to ignore until they lift (after a two-finger drag)
+  var twoFinger = null; // { ids?, lmx, lmy, x, y, raf, timer }
   var DRAG_PX = 8, LONG_MS = 500;
   function flushPointerMove() {
     if (!ptr) return;
@@ -1282,55 +1924,207 @@
       send({ t: "move", x: r4(pm.x), y: r4(pm.y) });
     }
   }
+  function capturePointer(id) {
+    try { if (screen.setPointerCapture) screen.setPointerCapture(id); } catch (e) {}
+  }
+  function startSinglePointer(e, p) {
+    touchAt(e.clientX, e.clientY);
+    var id = e.pointerId;
+    ptr = { id: id, pointerType: e.pointerType || "mouse", sx: e.clientX, sy: e.clientY, start: p, last: p,
+            mode: "pending", pendingMove: null, raf: 0, timer: 0 };
+    ptr.timer = setTimeout(function () {
+      if (ptr && ptr.id === id && ptr.mode === "pending") {
+        ptr.mode = "long";
+        send({ t: "long", x: r4(p.x), y: r4(p.y) });
+      }
+    }, LONG_MS);
+  }
+  function cancelSingleForTwoTouch() {
+    if (!ptr) return;
+    clearTimeout(ptr.timer);
+    if (ptr.raf) { cancelAnimationFrame(ptr.raf); ptr.raf = 0; }
+    if (ptr.mode === "drag") send({ t: "up", x: r4(ptr.last.x), y: r4(ptr.last.y) });
+    ptr = null;
+    touchEnd();
+  }
+  function startTwoTouchDrag() {
+    var a = touchPos[activeTouches[0]], b = touchPos[activeTouches[1]];
+    if (!a || !b) return;
+    var mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    var p = norm(mx, my);
+    if (twoFinger) endTwoFingerDrag(true);
+    twoFinger = { ids: [activeTouches[0], activeTouches[1]], lmx: mx, lmy: my, x: p.x, y: p.y, raf: 0, timer: null };
+    touchAt(mx, my);
+    send({ t: "down", x: r4(p.x), y: r4(p.y) });
+  }
   screen.addEventListener("pointerdown", function (e) {
-    if (e.button !== 0 || ptr || tpOn) return;
+    if (tpOn) { if (e.pointerType !== "mouse" || e.button === 0) showTpNotice(); return; }
+    if (e.pointerType === "touch") {
+      if (ignoreTouches[e.pointerId]) return;
+      var pt = norm(e.clientX, e.clientY);
+      if (!pt.inside) return;
+      e.preventDefault();
+      capturePointer(e.pointerId);
+      hoverHide();
+      touchPos[e.pointerId] = { x: e.clientX, y: e.clientY };
+      if (activeTouches.indexOf(e.pointerId) < 0) activeTouches.push(e.pointerId);
+      if (activeTouches.length >= 2) {
+        // Second finger: cancel the single-finger state and run a two-finger drag.
+        if (ptr && ptr.pointerType === "touch") cancelSingleForTwoTouch();
+        if (!twoFinger || !twoFinger.ids) startTwoTouchDrag();
+        return;
+      }
+      if (ptr || twoFinger) return;
+      startSinglePointer(e, pt);
+      return;
+    }
+    if (e.button !== 0 || ptr || twoFinger) return;
     var p = norm(e.clientX, e.clientY);
     if (!p.inside) return;
     e.preventDefault();
-    screen.setPointerCapture(e.pointerId);
-    touchAt(e.clientX, e.clientY);
-    ptr = { id: e.pointerId, sx: e.clientX, sy: e.clientY, start: p, mode: "pending", pendingMove: null, raf: 0 };
-    ptr.timer = setTimeout(function () {
-      if (ptr && ptr.mode === "pending") { ptr.mode = "long"; send({ t: "long", x: r4(p.x), y: r4(p.y) }); }
-    }, LONG_MS);
+    capturePointer(e.pointerId);
+    hoverHide();
+    startSinglePointer(e, p);
   });
   screen.addEventListener("pointermove", function (e) {
-    if (!ptr || e.pointerId !== ptr.id) return;
-    e.preventDefault();
-    touchAt(e.clientX, e.clientY);
-    if (ptr.mode === "pending" && Math.hypot(e.clientX - ptr.sx, e.clientY - ptr.sy) > DRAG_PX) {
-      clearTimeout(ptr.timer);
-      ptr.mode = "drag";
-      send({ t: "down", x: r4(ptr.start.x), y: r4(ptr.start.y) });
+    if (e.pointerType === "touch") {
+      if (ignoreTouches[e.pointerId]) return;
+      if (touchPos[e.pointerId]) touchPos[e.pointerId] = { x: e.clientX, y: e.clientY };
+      if (twoFinger && twoFinger.ids) {
+        if (twoFinger.ids.indexOf(e.pointerId) < 0) return;
+        e.preventDefault();
+        var ta = touchPos[twoFinger.ids[0]], tb = touchPos[twoFinger.ids[1]];
+        if (!ta || !tb) return;
+        var mx = (ta.x + tb.x) / 2, my = (ta.y + tb.y) / 2;
+        var from = norm(twoFinger.lmx, twoFinger.lmy), to = norm(mx, my);
+        twoFinger.lmx = mx; twoFinger.lmy = my;
+        twoFinger.x = Math.min(1, Math.max(0, twoFinger.x + (to.x - from.x)));
+        twoFinger.y = Math.min(1, Math.max(0, twoFinger.y + (to.y - from.y)));
+        if (!twoFinger.raf) twoFinger.raf = requestAnimationFrame(function () {
+          if (!twoFinger || !twoFinger.ids) return;
+          twoFinger.raf = 0;
+          send({ t: "move", x: r4(twoFinger.x), y: r4(twoFinger.y) });
+        });
+        return;
+      }
+      if (!ptr || e.pointerId !== ptr.id) return;
+      e.preventDefault();
+      touchAt(e.clientX, e.clientY);
+      var tp = norm(e.clientX, e.clientY);
+      ptr.last = tp;
+      if (ptr.mode === "pending" && Math.hypot(e.clientX - ptr.sx, e.clientY - ptr.sy) > DRAG_PX) {
+        clearTimeout(ptr.timer);
+        ptr.mode = "drag";
+        send({ t: "down", x: r4(ptr.start.x), y: r4(ptr.start.y) });
+      }
+      if (ptr.mode !== "drag") return;
+      ptr.pendingMove = tp;
+      if (!ptr.raf) ptr.raf = requestAnimationFrame(flushPointerMove);
+      return;
     }
-    if (ptr.mode !== "drag") return;
-    ptr.pendingMove = norm(e.clientX, e.clientY);
-    if (!ptr.raf) ptr.raf = requestAnimationFrame(flushPointerMove);
+    if (ptr && e.pointerId === ptr.id) {
+      e.preventDefault();
+      touchAt(e.clientX, e.clientY);
+      var mp = norm(e.clientX, e.clientY);
+      ptr.last = mp;
+      if (ptr.mode === "pending" && Math.hypot(e.clientX - ptr.sx, e.clientY - ptr.sy) > DRAG_PX) {
+        clearTimeout(ptr.timer);
+        ptr.mode = "drag";
+        send({ t: "down", x: r4(ptr.start.x), y: r4(ptr.start.y) });
+      }
+      if (ptr.mode !== "drag") return;
+      ptr.pendingMove = mp;
+      if (!ptr.raf) ptr.raf = requestAnimationFrame(flushPointerMove);
+      return;
+    }
+    if (ptr) { hoverHide(); return; }
+    if (tpOn) { if (tpNotice && tpNotice.hidden) showTpNotice(); hoverHide(); return; }
+    hoverShowAt(e.clientX, e.clientY);
   });
   function endPointer(e, cancelled) {
     if (!ptr || e.pointerId !== ptr.id) return;
     clearTimeout(ptr.timer);
     if (ptr.raf) { cancelAnimationFrame(ptr.raf); ptr.raf = 0; }
     touchEnd();
-    var p = norm(e.clientX, e.clientY);
+    var p = ptr.last;
+    if (!cancelled && e && typeof e.clientX === "number" && typeof e.clientY === "number") {
+      var np = norm(e.clientX, e.clientY);
+      if (isFinite(np.x) && isFinite(np.y)) p = np;
+    }
     if (ptr.mode === "pending" && !cancelled) send({ t: "tap", x: r4(ptr.start.x), y: r4(ptr.start.y) });
     else if (ptr.mode === "drag") {
-      var pm = ptr.pendingMove || p;
-      send({ t: "move", x: r4(pm.x), y: r4(pm.y) });
+      send({ t: "move", x: r4(p.x), y: r4(p.y) });
       send({ t: "up", x: r4(p.x), y: r4(p.y) });
     }
     ptr = null;
   }
-  screen.addEventListener("pointerup", function (e) { endPointer(e, false); });
-  screen.addEventListener("pointercancel", function (e) { endPointer(e, true); });
+  function endTouchPointer(e) {
+    var id = e.pointerId;
+    delete touchPos[id];
+    var idx = activeTouches.indexOf(id);
+    if (idx >= 0) activeTouches.splice(idx, 1);
+    if (ignoreTouches[id]) { delete ignoreTouches[id]; return; }
+    if (twoFinger && twoFinger.ids) {
+      if (twoFinger.ids.indexOf(id) < 0) return;
+      // Either finger lifting ends the two-finger drag; ignore the leftover finger until it lifts.
+      for (var i = 0; i < twoFinger.ids.length; i++) {
+        if (twoFinger.ids[i] !== id) ignoreTouches[twoFinger.ids[i]] = true;
+      }
+      endTwoFingerDrag(true);
+      touchEnd();
+      return;
+    }
+    endPointer(e, e.type === "pointercancel");
+  }
+  screen.addEventListener("pointerup", function (e) {
+    if (e.pointerType === "touch") { endTouchPointer(e); return; }
+    endPointer(e, false);
+  });
+  screen.addEventListener("pointercancel", function (e) {
+    if (e.pointerType === "touch") { endTouchPointer(e); return; }
+    endPointer(e, true);
+  });
+  screen.addEventListener("lostpointercapture", function (e) {
+    if (ptr && ptr.id === e.pointerId) endPointer(e, true);
+    if (e.pointerType === "touch") {
+      if (twoFinger && twoFinger.ids && twoFinger.ids.indexOf(e.pointerId) >= 0) endTouchPointer(e);
+      else {
+        delete touchPos[e.pointerId];
+        var idx = activeTouches.indexOf(e.pointerId);
+        if (idx >= 0) activeTouches.splice(idx, 1);
+      }
+    }
+  });
   screen.addEventListener("contextmenu", function (e) { e.preventDefault(); });
   function cancelPointer() {
     if (ptr) {
       clearTimeout(ptr.timer);
       if (ptr.raf) cancelAnimationFrame(ptr.raf);
+      // Audit M8: never leave the phone's finger down. End an active drag at the latest point.
+      if (ptr.mode === "drag") {
+        send({ t: "move", x: r4(ptr.last.x), y: r4(ptr.last.y) });
+        send({ t: "up", x: r4(ptr.last.x), y: r4(ptr.last.y) });
+      }
       ptr = null;
     }
     touchEnd();
+  }
+  function resetTouchTracking() {
+    touchPos = {}; activeTouches = []; ignoreTouches = {};
+  }
+  /** Window blur / page hidden: end any active touch cleanly so nothing stays stuck down. */
+  function abortActiveInput() {
+    cancelPointer(); // sends move+up at the latest point when a drag is active
+    if (twoFinger) {
+      if (twoFinger.ids) {
+        for (var i = 0; i < twoFinger.ids.length; i++) ignoreTouches[twoFinger.ids[i]] = true;
+      }
+      endTwoFingerDrag(true);
+    }
+    activeTouches = [];
+    touchPos = {};
+    touchEnd();
+    hoverHide();
   }
 
   // ---------------- hover pointer (mirror the mouse onto the phone screen) ----------------
@@ -1377,19 +2171,22 @@
     if (hoverIdle) clearTimeout(hoverIdle);
     hoverIdle = setTimeout(function () { hoverIdle = null; hoverHide(); }, 450);
   }
-  screen.addEventListener("pointermove", function (e) {
-    if (e.pointerType === "touch") return;
-    if (ptr) { hoverHide(); return; }
-    hoverShowAt(e.clientX, e.clientY);
-  });
   screen.addEventListener("pointerleave", function () { hoverHide(); });
+  window.addEventListener("blur", function () { abortActiveInput(); });
+  window.addEventListener("focus", function () { bleWakeReconnect(); });
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) abortActiveInput();
+    else bleWakeReconnect();
+  });
 
-  // ---------------- touch mode two-finger drag replaces separate scroll gestures ----------------
-  // A two-finger drag on a Chromebook trackpad (or wheel/two-finger scroll) over the picture
-  // presses down at the cursor on the phone, drags the content in the finger direction, and
-  // releases when the gesture stops. Controls outside the picture keep their normal behaviour.
+  // ---------------- touch mode two-finger drag (wheel and touchscreen) ----------------
+  // A two-finger drag on a Chromebook trackpad (or wheel/two-finger scroll) or two fingers on
+  // a touchscreen over the picture press down at the cursor on the phone, drag the content
+  // with the fingers, and release. Wheel deltas follow the scroll intent, the same direction
+  // as the arrow keys: scrolling down drags the content up, scrolling right drags it left.
+  // Ctrl+wheel (pinch) is ignored. Controls outside the picture keep their normal behaviour.
 
-  var twoFinger = null, TWO_IDLE_MS = 160;
+  var TWO_IDLE_MS = 300;
   function endTwoFingerDrag(sendUp) {
     if (!twoFinger) return;
     var d = twoFinger;
@@ -1401,13 +2198,17 @@
       send({ t: "up", x: r4(d.x), y: r4(d.y) });
     }
   }
-  function cancelTwoFingerDrag() { endTwoFingerDrag(false); }
+  function cancelTwoFingerDrag() { endTwoFingerDrag(true); }
   screen.addEventListener("wheel", function (e) {
-    if (tpOn || !linkOpen()) return;
+    if (e.ctrlKey) return; // pinch zoom: leave it to the browser and ignore it
+    if (tpOn) { showTpNotice(); return; }
+    if (!linkOpen()) return;
+    if (twoFinger && twoFinger.ids) { e.preventDefault(); return; }
     var box = pictureBox();
     var p = norm(e.clientX, e.clientY);
     if (!p.inside) return;
     e.preventDefault();
+    hoverHide();
     var ux = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? box.pw : 1;
     var uy = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? box.ph : 1;
     var dx = (e.deltaX * ux) / Math.max(1, box.pw);
@@ -1418,8 +2219,9 @@
       send({ t: "down", x: r4(p.x), y: r4(p.y) });
     }
     var d = twoFinger;
-    d.x = Math.min(1, Math.max(0, d.x + dx));
-    d.y = Math.min(1, Math.max(0, d.y + dy));
+    // Invert: deltaY > 0 means scroll down (content moves up = finger drags up, y decreases).
+    d.x = Math.min(1, Math.max(0, d.x - dx));
+    d.y = Math.min(1, Math.max(0, d.y - dy));
     if (!d.raf) d.raf = requestAnimationFrame(function () {
       if (twoFinger !== d) return;
       d.raf = 0;
@@ -1438,36 +2240,72 @@
   // button without moving the touch-mode cursor. The phone replies {t:"send", id, ok, how, err}.
   function cancelSendPending() {
     for (var id in sendPending) {
-      if (Object.prototype.hasOwnProperty.call(sendPending, id)) clearTimeout(sendPending[id].timer);
+      if (!Object.prototype.hasOwnProperty.call(sendPending, id)) continue;
+      var ps = sendPending[id];
+      if (ps && ps.timer) clearTimeout(ps.timer);
     }
-    sendPending = {};
+    sendPending = Object.create(null);
     sendInFlight = 0;
     var n = $("typeNote");
     if (n) n.textContent = "";
   }
+  // Reliable message send: on Wi-Fi dc.send throws / rejects when the channel is not open;
+  // on Bluetooth every write (including chunked long text) must be acknowledged first.
+  function sendVerified(o) {
+    if (bleOn) return bleWriteTextEnvelope(o);
+    return new Promise(function (resolve, reject) {
+      if (!(dc && dc.readyState === "open")) { reject(new Error("not connected")); return; }
+      try { dc.send(JSON.stringify(o)); resolve(); } catch (e) { reject(e); }
+    });
+  }
   function sendText() {
     if (!linkOpen()) { setStatus("Connect first"); return; }
     var s = textEl.value;
-    if (!s) return;
+    if (!s) { $("typeNote").textContent = "Type a message first."; textEl.focus(); return; }
     if (sendInFlight) { $("typeNote").textContent = "Still sending the last message..."; return; }
+    // Old app v1.0.11 has no proto:2 and no {t:"send"} handler (audit M2). Use its legacy
+    // text + key:"send" sequence; it has no delivery reply, so do not wait for one.
+    var legacy = !bleOn && (!info || info.proto !== 2);
+    if (legacy) {
+      textEl.value = "";
+      $("typeNote").textContent = "Sending...";
+      send({ t: "text", s: s });
+      send({ t: "key", k: "send" });
+      $("typeNote").textContent = "Sent (older phone app; no delivery check).";
+      setStatus("Sent");
+      return;
+    }
     var id = ++sendSeq;
     sendInFlight = id;
     textEl.value = "";
     $("typeNote").textContent = "Sending...";
-    sendPending[id] = {
-      text: s,
-      timer: setTimeout(function () {
-        if (!sendPending[id]) return;
-        // No reply (for example an older app version): clear quietly and allow the next send.
-        clearTimeout(sendPending[id].timer);
-        delete sendPending[id];
-        sendInFlight = 0;
-        $("typeNote").textContent = "";
-        setStatus("Send timed out");
-      }, 2500)
-    };
-    send({ t: "text", s: s });
-    send({ t: "send", id: id });
+    var timeoutMs = bleOn ? 7000 : 6000;
+    var key = String(id);
+    var ps = { id: id, seq: id, text: s, timer: null, timedOut: false };
+    ps.timer = setTimeout(function () {
+      if (!Object.prototype.hasOwnProperty.call(sendPending, key)) return;
+      var cur = sendPending[key];
+      if (cur !== ps) return;
+      cur.timer = null;
+      cur.timedOut = true;
+      if (sendInFlight === id) sendInFlight = 0;
+      if (!textEl.value) textEl.value = s;
+      $("typeNote").textContent = "No reply from the phone yet. Press Enter to try again; a late reply still counts.";
+      setStatus("Send timed out");
+    }, timeoutMs);
+    sendPending[key] = ps;
+    // One message owns typing and sending ({t:"send", id, s}); on Bluetooth nothing is sent
+    // until every text chunk write has been acknowledged by the phone.
+    sendVerified({ t: "send", id: id, s: s }).catch(function (err) {
+      if (Object.prototype.hasOwnProperty.call(sendPending, key) && sendPending[key] === ps) {
+        if (ps.timer) clearTimeout(ps.timer);
+        delete sendPending[key];
+      }
+      if (sendInFlight === id) sendInFlight = 0;
+      if (!textEl.value) textEl.value = s;
+      $("typeNote").textContent = "Could not send: " + (err && err.message ? err.message : (err || "write failed"));
+      setStatus("Send failed");
+    });
   }
   $("send").onclick = sendText;
 
@@ -1484,16 +2322,17 @@
     var x1 = 0.5, y1 = 0.5, x2 = 0.5, y2 = 0.5;
     // Arrow keys scroll the phone like a scroll wheel. Nathan asked for this direction:
     // Up scrolls down, Down scrolls up, Left scrolls right, Right scrolls left.
-    if (k === "ArrowUp") { y1 = 0.28; y2 = 0.72; }
-    else if (k === "ArrowDown") { y1 = 0.72; y2 = 0.28; }
-    else if (k === "ArrowLeft") { x1 = 0.25; x2 = 0.75; }
-    else if (k === "ArrowRight") { x1 = 0.75; x2 = 0.25; }
+    if (k === "ArrowUp") { y1 = 0.72; y2 = 0.28; }       // finger up -> content scrolls down
+    else if (k === "ArrowDown") { y1 = 0.28; y2 = 0.72; } // finger down -> content scrolls up
+    else if (k === "ArrowLeft") { x1 = 0.75; x2 = 0.25; } // finger left -> content scrolls right
+    else if (k === "ArrowRight") { x1 = 0.25; x2 = 0.75; } // finger right -> content scrolls left
     send({ t: "swipe", x1: x1, y1: y1, x2: x2, y2: y2, ms: SWIPE_MS });
     var a = denorm(x1, y1), b = denorm(x2, y2);
     touchAt(a.x, a.y);
     setTimeout(function () { touchAt(b.x, b.y); setTimeout(touchEnd, 180); }, 90);
   }
   textEl.addEventListener("keydown", function (e) {
+    if (e.isComposing || e.keyCode === 229) return; // IME composition is in progress: do not send yet
     if (ARROWS[e.key]) { e.preventDefault(); send({ t: "key", k: KEYMAP[e.key] }); return; } // paste box: caret keys go to the phone
     if (e.key === "Enter") {
       e.preventDefault();
@@ -1531,7 +2370,14 @@
   document.addEventListener("paste", function (e) {
     if (inField(e.target) || !linkOpen()) return;
     var s = e.clipboardData && e.clipboardData.getData("text");
-    if (s) { e.preventDefault(); send({ t: "text", s: s }); }
+    if (s) {
+      e.preventDefault();
+      if (bleOn) {
+        bleWriteTextEnvelope({ t: "text", s: s }).catch(function (err) {
+          setStatus("Could not paste to the phone: " + (err && err.message ? err.message : "write failed"));
+        });
+      } else send({ t: "text", s: s });
+    }
   });
   screen.addEventListener("pointerdown", function () { screen.focus({ preventScroll: true }); });
 
@@ -1549,7 +2395,7 @@
   } // end startApp
 })();
 </script>
-<script>(function(){var g=function(i){return document.getElementById(i)};try{var R=JSON.parse(localStorage.getItem("mp_relay")||"null");if(R){g("rUrls").value=R.urls||"";g("rU").value=R.u||"";g("rP").value=R.p||"";}}catch(e){}
-g("rSave").onclick=function(){localStorage.setItem("mp_relay",JSON.stringify({urls:g("rUrls").value.trim(),u:g("rU").value.trim(),p:g("rP").value}));location.reload();};})();</script>
+<script>(function(){var g=function(i){return document.getElementById(i)};var note=g("rNote");try{var R=JSON.parse(localStorage.getItem("mp_relay")||"null");if(R&&typeof R==="object"&&!Array.isArray(R)){g("rUrls").value=typeof R.urls==="string"?R.urls:"";g("rU").value=typeof R.u==="string"?R.u:"";g("rP").value=typeof R.p==="string"?R.p:"";}}catch(e){}
+g("rSave").onclick=function(){try{localStorage.setItem("mp_relay",JSON.stringify({urls:g("rUrls").value.trim(),u:g("rU").value.trim(),p:g("rP").value}));location.reload();}catch(e){if(note)note.textContent="Could not save on this browser (storage is blocked).";}};})();</script>
 </body>
 </html>

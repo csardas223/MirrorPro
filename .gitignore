@@ -4,6 +4,10 @@ build/
 */build/
 android/app/build/
 android/local.properties
+# Local signing config and keystores (CI uses GitHub Actions secrets)
+android/key.properties
+android/*.keystore
+android/*.jks
 captures/
 .externalNativeBuild/
 .cxx/

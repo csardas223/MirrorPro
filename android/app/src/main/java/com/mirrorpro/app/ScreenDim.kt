@@ -4,12 +4,17 @@ import android.content.Context
 import android.provider.Settings
 
 /**
- * "Dim screen while mirroring": minimum brightness and the longest screen timeout during a
- * session, using WRITE_SETTINGS. The user's values are saved first and put back on Stop, or on
- * the next app start if the app was killed mid-session.
+ * "Dim screen while mirroring": low but still readable brightness and the longest screen
+ * timeout during a session, using WRITE_SETTINGS. The user's values are saved first and put
+ * back on pause (phone locked / capture stopped) and on Stop. On resume the dim values are
+ * applied again without overwriting the saved originals. If the user's values cannot be
+ * written back (WRITE_SETTINGS revoked), the saved marker is kept so a later start can retry.
  */
 object ScreenDim {
     private const val PREFS = "mirrorpro"
+
+    // About 18% of the usual 0..255 brightness scale: dim, but the screen stays readable.
+    private const val DIM_BRIGHTNESS = 46
 
     fun canWrite(ctx: Context) = Settings.System.canWrite(ctx)
 
@@ -27,23 +32,39 @@ object ScreenDim {
                     .commit()
             }
             Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
-            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, 1)
+            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, DIM_BRIGHTNESS)
             Settings.System.putInt(cr, Settings.System.SCREEN_OFF_TIMEOUT, Int.MAX_VALUE)
         } catch (_: Throwable) {}
     }
 
+    /** Put the user's values back while the session is paused; keep the saved originals. */
+    fun pause(ctx: Context) {
+        restoreValues(ctx, dropSaved = false)
+    }
+
+    /** Final restore on Stop: put values back and only then forget the saved originals. */
     fun restore(ctx: Context) {
+        restoreValues(ctx, dropSaved = true)
+    }
+
+    private fun restoreValues(ctx: Context, dropSaved: Boolean): Boolean {
         try {
             val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            if (!p.getBoolean("dimSaved", false)) return
-            if (canWrite(ctx)) {
-                val cr = ctx.contentResolver
+            if (!p.getBoolean("dimSaved", false)) return false
+            if (!canWrite(ctx)) return false
+            val cr = ctx.contentResolver
+            try {
                 Settings.System.putInt(cr, Settings.System.SCREEN_OFF_TIMEOUT, p.getInt("dimTimeout", 30_000))
                 Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, p.getInt("dimBright", 128))
                 Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, p.getInt("dimMode", Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL))
+            } catch (_: Throwable) {
+                return false // keep dimSaved so the restore can be retried
             }
-            p.edit().remove("dimSaved").apply()
-        } catch (_: Throwable) {}
+            if (dropSaved) p.edit().remove("dimSaved").commit()
+            return true
+        } catch (_: Throwable) {
+            return false
+        }
     }
 }
 
@@ -77,7 +98,9 @@ object ShowTaps {
             val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             if (!p.getBoolean("tapsSaved", false)) return
             if (Settings.System.canWrite(ctx)) {
-                try { Settings.System.putInt(ctx.contentResolver, KEY, p.getInt("tapsOrig", 0)) } catch (_: Throwable) {}
+                try { Settings.System.putInt(ctx.contentResolver, KEY, p.getInt("tapsOrig", 0)) } catch (_: Throwable) { return }
+            } else {
+                return
             }
             p.edit().remove("tapsSaved").apply()
         } catch (_: Throwable) {}

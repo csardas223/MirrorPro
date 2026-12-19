@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- Phone audio (playback capture) must keep recording in the background on Android 14+. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- In-app update: lets the app hand the downloaded APK to Android's installer. -->
@@ -49,7 +51,7 @@
             android:name=".MirrorService"
             android:exported="false"
             android:stopWithTask="false"
-            android:foregroundServiceType="mediaProjection|connectedDevice" />
+            android:foregroundServiceType="mediaProjection|connectedDevice|microphone" />
 
         <activity
             android:name=".ResumeActivity"

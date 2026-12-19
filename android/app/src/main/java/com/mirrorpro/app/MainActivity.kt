@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -47,7 +48,9 @@ class MainActivity : Activity() {
     private lateinit var updateProgress: ProgressBar
     private lateinit var updateButton: Button
     private lateinit var updateCheckButton: Button
+    private lateinit var updateInstallButton: Button
     private var updater: Updater? = null
+    private var updatePendingAfterNotif = false
     private var qrCode = ""
     private var autoStartPending = false
     private var writeAsked = false
@@ -151,10 +154,30 @@ class MainActivity : Activity() {
         updateButton = Button(this).apply {
             text = "Update"
             visibility = android.view.View.GONE
-            setOnClickListener { updater?.startUpdate() }
+            setOnClickListener {
+                if (Build.VERSION.SDK_INT >= 33 &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    updatePendingAfterNotif = true
+                    statusView.text = "Status: Allow notifications so Mirror Pro can show the install and resume prompts. The update still works while the app stays open."
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_UPD_NOTIF)
+                } else {
+                    updater?.startUpdate()
+                }
+            }
+        }
+        updateInstallButton = Button(this).apply {
+            text = "Install"
+            visibility = android.view.View.GONE
+            setOnClickListener {
+                if (updater?.openInstallConfirmation() != true) {
+                    updateState.text = "Return to Mirror Pro and tap Install again, or open the Mirror Pro update ready notification."
+                }
+            }
         }
         updateRow.addView(updateCheckButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         updateRow.addView(updateButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        updateRow.addView(updateInstallButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         col.addView(updateRow)
         col.addView(label("The update downloads and installs inside the app. Mirroring stops while it installs; start it again after the update.").apply {
             textSize = 12f
@@ -199,9 +222,11 @@ class MainActivity : Activity() {
                     (state == Updater.ERROR && updater?.updateAvailable() == true)
                 updateButton.visibility = if (hasUpdate) android.view.View.VISIBLE else android.view.View.GONE
                 updateButton.text = if (state == Updater.ERROR) "Retry" else "Update"
+                val waitingConfirm = state == Updater.READY_TO_INSTALL && updater?.canOpenConfirmation() == true
+                updateInstallButton.visibility = if (waitingConfirm) android.view.View.VISIBLE else android.view.View.GONE
                 val busyState = state == Updater.CHECKING || state == Updater.DOWNLOADING || state == Updater.READY_TO_INSTALL
                 updateButton.isEnabled = !busyState && (state != Updater.NEED_PERMISSION || updater?.updateAvailable() == true)
-                updateCheckButton.isEnabled = state != Updater.CHECKING && state != Updater.DOWNLOADING
+                updateCheckButton.isEnabled = !busyState && state != Updater.NEED_PERMISSION
                 if (state == Updater.CHECKING) { updateProgress.visibility = android.view.View.GONE; updateProgress.progress = 0 }
                 if (state == Updater.DOWNLOADING) updateProgress.visibility = android.view.View.VISIBLE
                 if (state == Updater.UP_TO_DATE || state == Updater.ERROR || state == Updater.INSTALLED ||
@@ -238,6 +263,11 @@ class MainActivity : Activity() {
         AppState.addListener(listener)
         refresh()
         updater?.onResume()
+        if (updater?.canOpenConfirmation() == true) {
+            updateInstallButton.visibility = android.view.View.VISIBLE
+            updateCheckButton.isEnabled = false
+            updateButton.visibility = android.view.View.GONE
+        }
         if (autoStartPending) {
             autoStartPending = false
             window.decorView.post {
@@ -341,16 +371,23 @@ class MainActivity : Activity() {
         }
     }
 
+    // Ask notifications first with a short reason (update and "Tap to resume" prompts), then the
+    // optional microphone permission for phone audio, then open the screen-capture prompt.
     private fun askNotifThenCapture() {
-        val need = ArrayList<String>()
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) need.add(Manifest.permission.POST_NOTIFICATIONS)
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            need.add(Manifest.permission.RECORD_AUDIO) // phone audio forwarding (Wi-Fi), optional
+        ) {
+            statusView.text = "Status: Allow notifications so Android can show the update installer and the resume prompt. You can skip it; the app still works."
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+            return
         }
-        if (need.isNotEmpty()) {
-            requestPermissions(need.toTypedArray(), REQ_NOTIF)
+        askMicThenCapture()
+    }
+
+    private fun askMicThenCapture() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            statusView.text = "Status: Allow microphone for phone audio in Wi-Fi mode (optional; it is not used in Bluetooth mode)."
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
             return
         }
         askForCapture()
@@ -358,7 +395,14 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_NOTIF) askForCapture() // works either way; the notification is just hidden if denied
+        if (requestCode == REQ_NOTIF) askMicThenCapture() // works either way; notifications are just hidden if denied
+        if (requestCode == REQ_MIC) askForCapture() // optional; audio is simply silent if denied
+        if (requestCode == REQ_UPD_NOTIF) {
+            if (updatePendingAfterNotif) {
+                updatePendingAfterNotif = false
+                updater?.startUpdate()
+            }
+        }
         if (requestCode == REQ_BT) {
             if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) onStartStop()
             else statusView.text = "Status: Bluetooth mode needs the Nearby devices permission"
@@ -367,8 +411,15 @@ class MainActivity : Activity() {
 
     private fun askForCapture(req: Int = REQ_CAPTURE) {
         val mpm = getSystemService(MediaProjectionManager::class.java)
+        // Android 14 QPR2+/15 defaults to "Share a single app"; ask for the whole default display.
+        val intent = if (Build.VERSION.SDK_INT >= 34) {
+            mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            @Suppress("DEPRECATION")
+            mpm.createScreenCaptureIntent()
+        }
         @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), req)
+        startActivityForResult(intent, req)
     }
 
     @Deprecated("Deprecated in Java")
@@ -376,7 +427,8 @@ class MainActivity : Activity() {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_BT_ON) {
-            if (bluetoothOn()) askNotifThenCapture() else statusView.text = "Status: Bluetooth is off"
+            // Continue the normal start chain (Modify system settings, battery, notifications, capture).
+            if (bluetoothOn()) onStartStop() else statusView.text = "Status: Bluetooth is off"
             return
         }
         if (requestCode == REQ_WRITE || requestCode == REQ_BATTERY) {
@@ -426,6 +478,8 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_NOTIF = 10
+        private const val REQ_MIC = 17
+        private const val REQ_UPD_NOTIF = 18
         private const val REQ_CAPTURE = 11
         private const val REQ_BT = 12
         private const val REQ_BT_ON = 13

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,6 +7,21 @@ plugins {
 
 // CI passes the run number so every release has a higher versionCode (lets Android update in place).
 val buildNumber: Int = (System.getenv("GITHUB_RUN_NUMBER") ?: "0").toIntOrNull() ?: 0
+
+// Release signing comes from GitHub Actions secrets (environment variables in CI) or from a
+// local, git-ignored android/key.properties. No keystore or password is stored in this repo.
+val keyProps = Properties()
+val keyPropsFile = rootProject.file("key.properties")
+if (keyPropsFile.exists()) keyPropsFile.inputStream().use { keyProps.load(it) }
+fun signingValue(env: String, prop: String): String? =
+    (System.getenv(env) ?: keyProps.getProperty(prop))?.takeIf { it.isNotBlank() }
+val releaseStorePath = signingValue("MIRRORPRO_KEYSTORE_FILE", "storeFile")
+val releaseStorePassword = signingValue("MIRRORPRO_KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingValue("MIRRORPRO_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingValue("MIRRORPRO_KEY_PASSWORD", "keyPassword")
+val releaseKeystore = releaseStorePath?.let { file(it) }
+val hasReleaseKey = releaseKeystore != null && releaseKeystore.exists() &&
+    !releaseStorePassword.isNullOrEmpty() && !releaseKeyAlias.isNullOrEmpty() && !releaseKeyPassword.isNullOrEmpty()
 
 android {
     namespace = "com.mirrorpro.app"
@@ -19,21 +36,21 @@ android {
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
-    // The keystore is committed on purpose (free hobby app): local and CI builds share one
-    // signature, so a newer APK installs over an older one. Do not reuse this key for anything else.
     signingConfigs {
-        create("fm") {
-            storeFile = file("mirrorpro.keystore")
-            storePassword = "mirrorpro"
-            keyAlias = "mirrorpro"
-            keyPassword = "mirrorpro"
+        if (hasReleaseKey) {
+            create("release") {
+                storeFile = releaseKeystore!!
+                storePassword = releaseStorePassword!!
+                keyAlias = releaseKeyAlias!!
+                keyPassword = releaseKeyPassword!!
+            }
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("fm")
+            if (hasReleaseKey) signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {

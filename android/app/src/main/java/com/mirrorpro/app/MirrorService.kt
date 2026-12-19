@@ -1,5 +1,7 @@
 package com.mirrorpro.app
 
+import android.Manifest
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,6 +12,7 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
@@ -49,6 +52,8 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * Foreground service (type mediaProjection). Captures the screen once per Start and keeps
@@ -67,6 +72,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         const val ACTION_START = "com.mirrorpro.app.START"
         const val ACTION_STOP = "com.mirrorpro.app.STOP"
         const val ACTION_RESUME = "com.mirrorpro.app.RESUME"
+        const val ACTION_TRACKPAD_OFF = "com.mirrorpro.app.TRACKPAD_OFF"
         const val EXTRA_DATA = "data"
         const val EXTRA_MODE = "mode"
         const val MODE_WIFI = "wifi"
@@ -80,9 +86,28 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         private const val MAX_LONG_SIDE = 1280
         private const val FPS = 30
         private const val MAX_FILE = 64 * 1024 * 1024
+        private const val MAX_TOTAL_FILE = 64 * 1024 * 1024
+        private const val MAX_FILE_CHUNKS = 250_000
+        private const val FILE_IDLE_MS = 60_000L
+        private const val MAX_RELAY_URLS = 8
     }
 
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+
+    /**
+     * Submit to [worker] safely. OkHttp, Bluetooth, display and WebRTC callbacks can arrive after
+     * Stop has shut the worker down; they must be ignored instead of throwing
+     * RejectedExecutionException and killing the process.
+     */
+    private fun workerExec(task: () -> Unit) {
+        if (worker.isShutdown || worker.isTerminated) return
+        try {
+            worker.execute(task)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        } catch (_: Throwable) {
+        }
+    }
+
     private val main = Handler(Looper.getMainLooper())
     // Input (taps, keys, typing, hover, trackpad) runs here at high priority, never behind file or audio work.
     private val inputThread = HandlerThread("MirrorProInput", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
@@ -94,14 +119,14 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     private var capture: ScreenCapture? = null
     private var source: VideoSource? = null
     private var track: VideoTrack? = null
-    private var signaling: PeerJsSignaling? = null
+    @Volatile private var signaling: PeerJsSignaling? = null
 
     // Current browser session.
-    private var pc: PeerConnection? = null
+    @Volatile private var pc: PeerConnection? = null
     @Volatile private var dc: DataChannel? = null          // "ctl": control messages (fast path)
     @Volatile private var dcBulk: DataChannel? = null      // "blk": phone audio and file chunks
-    private var remotePeer: String? = null
-    private var connectionId: String? = null
+    @Volatile private var remotePeer: String? = null
+    @Volatile private var connectionId: String? = null
     private var connectionType = "media"
     private var remoteDescSet = false
     private val pendingCandidates = mutableListOf<IceCandidate>()
@@ -113,8 +138,8 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     /** Screen capture stopped (lock, or sharing ended from the system UI) but the link is kept. */
     @Volatile private var paused = false
     @Volatile private var stopping = false
-    private var started = false
-    private var bleMode = false
+    @Volatile private var started = false
+    @Volatile private var bleMode = false
 
     // Live settings from the browser ({t:"cfg"}).
     private var bleLong = BLE_LONG_SIDE
@@ -125,9 +150,15 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     private var wifiAuto = false     // off = MAINTAIN_RESOLUTION, as before settings existed
 
     // Bluetooth mode.
-    private var ble: BleServer? = null
+    @Volatile private var ble: BleServer? = null
     @Volatile private var jpeg: JpegCapture? = null
     private var bleOverdrive = false
+    private var customRelay: RelayCfg? = null
+    private var pcDisconnectTimer: ScheduledFuture<*>? = null
+    private var totalFileBytes = 0L
+    private var fileCleanupScheduled = false
+
+    private data class RelayCfg(val urls: List<String>, val username: String, val password: String)
 
     // Trackpad mode, phone audio (Wi-Fi), file drops.
     @Volatile private var trackpadOn = false
@@ -136,16 +167,16 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     private val files = HashMap<String, FileSession>()
 
     private val displayListener = object : DisplayManager.DisplayListener {
-        override fun onDisplayAdded(id: Int) {}
-        override fun onDisplayRemoved(id: Int) {}
+        override fun onDisplayAdded(id: Int) { workerExec { if (started && !stopping) onDisplayChangedW() } }
+        override fun onDisplayRemoved(id: Int) { workerExec { if (started && !stopping) onDisplayChangedW() } }
         override fun onDisplayChanged(id: Int) {
-            if (id == Display.DEFAULT_DISPLAY) worker.execute { onDisplayChangedW() }
+            if (id == Display.DEFAULT_DISPLAY) workerExec { onDisplayChangedW() }
         }
     }
 
     private val netCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            worker.execute { if (started && !stopping) signaling?.kick() }
+            workerExec { if (started && !stopping) signaling?.kick() }
         }
     }
 
@@ -153,7 +184,13 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         override fun onStop() {
             // Locking the phone (Android 15+) or "stop sharing" in the system UI. Keep the
             // Bluetooth / Wi-Fi link up and wait for the user to resume.
-            worker.execute { pauseCapture() }
+            workerExec { pauseCapture() }
+        }
+
+        // Android 14+: with the default-display capture config the captured region can change
+        // (fold, rotation, app switch). Resize the one virtual display to follow it.
+        override fun onCapturedContentResize(width: Int, height: Int) {
+            workerExec { onCapturedContentResizeW(width, height) }
         }
     }
 
@@ -167,16 +204,24 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> { stopEverything("Stopped"); return START_NOT_STICKY }
+            ACTION_TRACKPAD_OFF -> {
+                try { ControlService.setTrackpadMode(false) } catch (_: Throwable) {}
+                trackpadOn = false
+                if (started && !stopping) status(AppState.status)
+                else if (!started) { stopSelf(); return START_NOT_STICKY }
+                return START_STICKY
+            }
             ACTION_START -> {
                 val data = consent(intent)
-                if (data == null || started) return START_STICKY
+                if (started) return START_STICKY
+                if (data == null) { stopSelf(); return START_NOT_STICKY }
                 bleMode = intent.getStringExtra(EXTRA_MODE) == MODE_BLE
                 // Must be in the foreground with type mediaProjection BEFORE getMediaProjection (Android 14).
                 if (!foreground(true, "Waiting for browser")) { stopSelf(); return START_NOT_STICKY }
                 started = true
                 AppState.set(true, "Starting")
                 sessionOn()
-                worker.execute {
+                workerExec {
                     try {
                         if (bleMode) setupBle(data)
                         else {
@@ -189,10 +234,13 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                 }
             }
             ACTION_RESUME -> {
-                val data = consent(intent) ?: return START_STICKY
-                if (!started || stopping) return START_STICKY
-                if (!foreground(true, "Resuming")) return START_STICKY
-                worker.execute { resumeCapture(data) }
+                // Fresh startForegroundService() when the service was already gone/stopping must
+                // never return without startForeground() or stopSelf() (FGS timeout crash).
+                if (!started || stopping) { stopSelf(); return START_NOT_STICKY }
+                val data = consent(intent)
+                if (data == null) return START_STICKY // already a foreground service from the paused session
+                if (!foreground(true, "Resuming")) { stopSelf(); return START_NOT_STICKY }
+                workerExec { resumeCapture(data) }
             }
             null -> {
                 // START_STICKY restart after the system killed us: no screen-capture consent
@@ -205,7 +253,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                 AppState.set(true, "Restarted. Tap Resume on the phone")
                 AppState.setPaused(true)
                 sessionOn()
-                worker.execute {
+                workerExec {
                     try {
                         if (bleMode) setupBle(null)
                         else { setupMedia(null); connectSignaling() }
@@ -215,7 +263,10 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                     }
                 }
             }
-            else -> return START_STICKY
+            else -> {
+                if (!started) { stopSelf(); return START_NOT_STICKY }
+                return START_STICKY
+            }
         }
         return START_STICKY
     }
@@ -226,18 +277,49 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         @Suppress("DEPRECATION") intent.getParcelableExtra(EXTRA_DATA)
     }
 
+    private fun hasMicPermission(): Boolean = try {
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    } catch (_: Throwable) { false }
+
+    /** True while Mirror Pro has a visible activity (Android 14+ while-in-use rule for the mic type). */
+    private fun isAppVisible(): Boolean = try {
+        val am = getSystemService(ActivityManager::class.java)
+        val info = am?.runningAppProcesses?.firstOrNull { it.pid == Process.myPid() }
+        info != null && info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+    } catch (_: Throwable) { false }
+
+    private fun notificationsEnabled(): Boolean = try {
+        getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() ?: true
+    } catch (_: Throwable) { true }
+
     /**
-     * Foreground with mediaProjection (when capturing) plus connectedDevice, so the service stays
-     * in the foreground while capture is paused and the Bluetooth / Wi-Fi link is kept.
+     * Foreground with mediaProjection (when capturing), connectedDevice (link stays up while
+     * paused) and microphone (phone audio keeps recording in the background) when RECORD_AUDIO
+     * is granted and the app is visible. Android 14+ can refuse the microphone type from the
+     * background; that falls back to the other types without crashing.
      */
-    private fun foreground(capturing: Boolean, text: String): Boolean = try {
-        val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+    private fun foreground(capturing: Boolean, text: String): Boolean {
+        val base = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
             (if (capturing) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0)
-        startForeground(NOTIF_ID, buildNotification(text), type)
-        true
-    } catch (t: Throwable) {
-        AppState.setStatus("Could not run in the foreground: ${t.message}")
-        false
+        if (Build.VERSION.SDK_INT >= 30 && hasMicPermission() && isAppVisible()) {
+            try {
+                startForeground(
+                    NOTIF_ID, buildNotification(text),
+                    base or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+                return true
+            } catch (_: SecurityException) {
+                // While-in-use microphone type refused (background start): fall back below.
+            } catch (_: Throwable) {
+            }
+        }
+        return try {
+            startForeground(NOTIF_ID, buildNotification(text), base)
+            true
+        } catch (t: Throwable) {
+            AppState.setStatus("Could not run in the foreground: ${t.message}")
+            false
+        }
     }
 
     /** Swiping the app away from Recents must not end mirroring. */
@@ -283,7 +365,12 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         cap.initialize(h, applicationContext, src.capturerObserver)
         val (w, hh) = captureSize(wifiLong)
         capW = w; capH = hh
-        cap.startCapture(w, hh, FPS)
+        try {
+            cap.startCapture(w, hh, FPS)
+        } catch (t: Throwable) {
+            try { cap.dispose() } catch (_: Throwable) {}
+            throw t
+        }
         capture = cap
         startAudioFor(cap.projection())
     }
@@ -296,7 +383,12 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         val cap = JpegCapture(applicationContext, data, projectionCallback) { server.offerFrame(it) }
         cap.quality = jpegQuality
         cap.overdrive = bleOverdrive
-        cap.start(w, h)
+        try {
+            cap.start(w, h)
+        } catch (t: Throwable) {
+            try { cap.stop() } catch (_: Throwable) {}
+            throw t
+        }
         jpeg = cap
         server.captureRestarted()
     }
@@ -306,13 +398,28 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         if (!started || stopping || paused) return
         paused = true
         AppState.setPaused(true)
-        try { capture?.stopCapture(); capture?.dispose() } catch (_: Throwable) {}
+        try { capture?.stopCapture() } catch (_: Throwable) {}
+        try { capture?.dispose() } catch (_: Throwable) {}
         capture = null
         try { jpeg?.stop() } catch (_: Throwable) {}
         jpeg = null
         stopAudio()
-        main.post { if (started && !stopping) foreground(false, "Paused. Tap to resume mirroring") }
-        status("Paused: phone locked or sharing stopped. Tap Resume")
+        // Restore readable brightness while paused; resume re-applies it.
+        ScreenDim.pause(this)
+        // Never leave Trackpad mode swallowing touches over the lock screen or after a pause.
+        if (trackpadOn) {
+            try { ControlService.setTrackpadMode(false) } catch (_: Throwable) {}
+        }
+        val notifOk = notificationsEnabled()
+        val pausedMsg = if (notifOk) "Paused: phone locked or sharing stopped. Tap Resume"
+            else "Paused: phone locked. Notifications are off, open Mirror Pro and tap Resume"
+        val notifText = if (notifOk) "Paused. Tap to resume mirroring" else pausedMsg
+        main.post { if (started && !stopping) foreground(false, notifText) }
+        status(pausedMsg)
+        if (!notifOk) {
+            // The resume notification may be silently dropped: tell the browser too.
+            sendToBrowser(JSONObject().put("t", "error").put("m", "Paused: notifications are off on the phone. Open Mirror Pro and tap Resume."))
+        }
         showResumeNotification()
         sendInfo()
     }
@@ -335,6 +442,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         }
         paused = false
         AppState.setPaused(false)
+        if (getSharedPreferences("mirrorpro", MODE_PRIVATE).getBoolean("dim", true)) ScreenDim.apply(this)
         if (!bleMode) startAudioFor(capture?.projection())
         try { getSystemService(NotificationManager::class.java).cancel(RESUME_NOTIF_ID) } catch (_: Throwable) {}
         status(if (bleMode) "Mirroring resumed (Bluetooth)" else if (pc != null) "Connected" else "Ready. Enter the code in the browser")
@@ -342,6 +450,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     }
 
     private fun showResumeNotification() {
+        if (!notificationsEnabled()) return // status + browser message already carry the resume hint
         try {
             val nm = getSystemService(NotificationManager::class.java)
             if (nm.getNotificationChannel(RESUME_CHANNEL) == null) {
@@ -378,7 +487,11 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             sendInfo()
             return
         }
-        if (capture == null) return
+        if (capture == null) {
+            // M11: rotation/fold while paused must still refresh the browser's info (w/h/rot).
+            sendInfo()
+            return
+        }
         val (w, h) = captureSize(wifiLong)
         if (w != capW || h != capH) {
             capW = w; capH = h
@@ -387,8 +500,23 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         sendInfo()
     }
 
-    /** {t:"cfg", long, q, fps, auto} from the browser's settings panel. Worker thread. */
+    /** Android 14+ onCapturedContentResize: keep the capture size in step with the content. */
+    private fun onCapturedContentResizeW(width: Int, height: Int) {
+        if (!started || stopping || paused || width <= 0 || height <= 0) return
+        val longSide = if (bleMode) bleLong else wifiLong
+        val scale = minOf(1.0, longSide.toDouble() / maxOf(width, height))
+        fun even(v: Double) = maxOf(2, (Math.round(v / 2.0) * 2).toInt())
+        val w = even(width * scale)
+        val h = even(height * scale)
+        if (w == capW && h == capH) return
+        capW = w; capH = h
+        if (bleMode) jpeg?.resize(w, h) else capture?.resize(w, h)
+        sendInfo()
+    }
+
+    /** {t:"cfg", long, q, fps, auto, relay} from the browser's settings panel. Worker thread. */
     private fun applyCfg(m: JSONObject) {
+        if (m.has("relay")) customRelay = parseRelay(m.optJSONObject("relay"))
         val long = m.optInt("long", if (bleMode) bleLong else wifiLong).coerceIn(120, MAX_CFG_LONG)
         val q = m.optInt("q", 50).coerceIn(10, 95)
         val fps = m.optInt("fps", if (bleMode) 10 else FPS).coerceIn(1, 30)
@@ -428,10 +556,26 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         AppState.setStatus("Starting Bluetooth")
     }
 
-    override fun onBleStatus(s: String) { worker.execute { if (started && !stopping) status(s) } }
+    override fun onBleStatus(s: String) { workerExec { if (started && !stopping) status(s) } }
     override fun onBleControl(text: String) = onControl(text) { o -> ble?.sendJson(o.toString(), false) }
-    override fun onBleSubscribed() { worker.execute { sendInfo() } }
-    override fun onBleConnected(connected: Boolean) { if (connected) worker.execute { sendInfo() } }
+    override fun onBleSubscribed() { workerExec { sendInfo() } }
+    override fun onBleConnected(connected: Boolean) {
+        if (connected) {
+            workerExec { sendInfo() }
+        } else {
+            // BLE link dropped: never leave a touch finger stuck down (the drag watchdog would
+            // later inject a stray tap) and hide the hover pointer.
+            try { ControlService.instance?.cancelDrag() } catch (_: Throwable) {}
+            try { ControlService.instance?.hideHover() } catch (_: Throwable) {}
+            workerExec {
+                if (stopping) return@workerExec
+                clearFiles() // partial BLE uploads must not survive a disconnect
+                if (trackpadOn) {
+                    try { ControlService.setTrackpadMode(false) } catch (_: Throwable) {}
+                }
+            }
+        }
+    }
     override fun wantFrame() { jpeg?.requestFrame() }
 
     // ---------------- signaling ----------------
@@ -458,33 +602,75 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         }
     }
 
-    private fun iceServers(): List<PeerConnection.IceServer> = listOf(
-        PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-        // OpenRelay free TURN (best effort; may be unavailable).
-        PeerConnection.IceServer.builder(
-            listOf(
-                "turn:openrelay.metered.ca:80",
-                "turn:openrelay.metered.ca:443",
-                "turn:openrelay.metered.ca:443?transport=tcp",
-            )
-        ).setUsername("openrelayproject").setPassword("openrelayproject").createIceServer(),
-    )
+    /** Validate a custom relay object {urls, u, p} from the page (OFFER payload or cfg message). */
+    private fun parseRelay(o: JSONObject?): RelayCfg? {
+        if (o == null) return null
+        val raw = o.optString("urls", "")
+        val user = o.optString("u", "").take(256)
+        val pass = o.optString("p", "").take(256)
+        val urls = raw.split(Regex("[\\s,]+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.length <= 300 }
+            .filter {
+                val l = it.lowercase()
+                l.startsWith("turn:") || l.startsWith("turns:") || l.startsWith("stun:") || l.startsWith("stuns:")
+            }
+            .distinct()
+            .take(MAX_RELAY_URLS)
+        if (urls.isEmpty()) return null
+        return RelayCfg(urls, user, pass)
+    }
+
+    /** STUN plus the optional custom relay from the page; the dead OpenRelay TURN is gone. */
+    private fun iceServers(): List<PeerConnection.IceServer> {
+        val list = ArrayList<PeerConnection.IceServer>()
+        try {
+            list.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
+        } catch (_: Throwable) {}
+        val relay = customRelay ?: return list
+        try {
+            val b = PeerConnection.IceServer.builder(relay.urls)
+            if (relay.username.isNotEmpty()) b.setUsername(relay.username)
+            if (relay.password.isNotEmpty()) b.setPassword(relay.password)
+            list.add(b.createIceServer())
+        } catch (_: Throwable) {}
+        return list
+    }
 
     private fun handleOffer(src: String, payload: JSONObject) {
         val f = factory ?: return
         val sdpObj = payload.optJSONObject("sdp") ?: return
-        closePeer(null) // one viewer at a time; a new offer replaces the old session
+        // One viewer at a time. While another browser is connected, a new offer is rejected
+        // unless it asks to replace it. The rejected/replaced page gets LEAVE with a reason so
+        // it stops auto-retrying instead of the two viewers fighting forever.
+        val existing = remotePeer
+        if (existing != null && existing != src && !payload.optBoolean("replace", false)) {
+            try { signaling?.send("LEAVE", src, JSONObject().put("reason", "busy")) } catch (_: Throwable) {}
+            status("Another device is already connected. Ready")
+            return
+        }
+        if (existing != null) {
+            closePeer(null)
+            if (existing != src) {
+                try { signaling?.send("LEAVE", existing, JSONObject().put("reason", "replaced")) } catch (_: Throwable) {}
+            }
+        } else {
+            closePeer(null)
+        }
         remotePeer = src
         connectionId = payload.optString("connectionId").ifEmpty { "mc_" + System.nanoTime() }
         connectionType = payload.optString("type").ifEmpty { "media" }
         remoteDescSet = false
         pendingCandidates.clear()
+        // Apply the relay from the accepted offer only (a rejected busy offer must not change
+        // the relay settings of the connected viewer).
+        if (payload.has("relay")) customRelay = parseRelay(payload.optJSONObject("relay"))
 
         val cfg = PeerConnection.RTCConfiguration(iceServers()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
         }
-        val myConn = connectionId
+        val myConn: String = connectionId ?: return
         val peer = f.createPeerConnection(cfg, object : PeerConnection.Observer {
             override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {}
@@ -496,8 +682,8 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             override fun onRenegotiationNeeded() {}
             override fun onAddTrack(r: RtpReceiver?, s: Array<out MediaStream>?) {}
             override fun onIceCandidate(c: IceCandidate) {
-                worker.execute {
-                    if (connectionId != myConn) return@execute
+                workerExec {
+                    if (connectionId != myConn) return@workerExec
                     val cand = JSONObject()
                         .put("candidate", c.sdp)
                         .put("sdpMid", c.sdpMid)
@@ -507,19 +693,27 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                 }
             }
             override fun onConnectionChange(s: PeerConnection.PeerConnectionState) {
-                worker.execute {
-                    if (connectionId != myConn) return@execute
+                workerExec {
+                    if (connectionId != myConn) return@workerExec
                     when (s) {
-                        PeerConnection.PeerConnectionState.CONNECTED -> status(if (paused) "Connected (paused. Tap Resume)" else "Connected")
-                        PeerConnection.PeerConnectionState.DISCONNECTED -> status("Connection unstable")
+                        PeerConnection.PeerConnectionState.CONNECTED -> {
+                            cancelPcDisconnectTimer()
+                            status(if (paused) "Connected (paused. Tap Resume)" else "Connected")
+                            // H1: the ctl channel may already be open; send info on reconnect too.
+                            if (dc?.state() == DataChannel.State.OPEN) sendInfo()
+                        }
+                        PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                            status("Connection unstable")
+                            schedulePcDisconnect(myConn)
+                        }
                         PeerConnection.PeerConnectionState.FAILED -> closePeer("Connection failed. Ready")
                         else -> {}
                     }
                 }
             }
             override fun onDataChannel(ch: DataChannel) {
-                worker.execute {
-                    if (connectionId != myConn) return@execute
+                workerExec {
+                    if (connectionId != myConn) return@workerExec
                     val label = ch.label()
                     if (label == "ctl") {
                         val old = dc
@@ -529,7 +723,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                         ch.registerObserver(object : DataChannel.Observer {
                             override fun onBufferedAmountChange(l: Long) {}
                             override fun onStateChange() {
-                                if (ch.state() == DataChannel.State.OPEN) worker.execute { if (dc === ch) sendInfo() }
+                                if (ch.state() == DataChannel.State.OPEN) workerExec { if (dc === ch) sendInfo() }
                             }
                             override fun onMessage(buf: DataChannel.Buffer) {
                                 val bytes = ByteArray(buf.data.remaining())
@@ -537,6 +731,9 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                                 onControl(String(bytes, Charsets.UTF_8)) { o -> send(ch, o) }
                             }
                         })
+                        // H1: the channel is often already OPEN when this callback runs, so
+                        // onStateChange never fires. Send info now that the observer is set.
+                        if (ch.state() == DataChannel.State.OPEN) sendInfo()
                     } else if (label == "blk") {
                         // Bulk channel: file chunks from the browser; replies still go on "ctl".
                         val old = dcBulk
@@ -562,18 +759,18 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
 
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdpObj.optString("sdp"))
         peer.setRemoteDescription(object : SdpAdapter() {
-            override fun onSetSuccess() = worker.execute {
-                if (pc !== peer) return@execute
+            override fun onSetSuccess() = workerExec {
+                if (pc !== peer) return@workerExec
                 remoteDescSet = true
                 attachTrack(peer)
                 pendingCandidates.forEach { peer.addIceCandidate(it) }
                 pendingCandidates.clear()
                 peer.createAnswer(object : SdpAdapter() {
-                    override fun onCreateSuccess(sd: SessionDescription) = worker.execute {
-                        if (pc !== peer) return@execute
+                    override fun onCreateSuccess(sd: SessionDescription) = workerExec {
+                        if (pc !== peer) return@workerExec
                         peer.setLocalDescription(object : SdpAdapter() {
-                            override fun onSetSuccess() = worker.execute {
-                                if (pc !== peer) return@execute
+                            override fun onSetSuccess() = workerExec {
+                                if (pc !== peer) return@workerExec
                                 val p = JSONObject()
                                     .put("sdp", JSONObject().put("type", "answer").put("sdp", sd.description))
                                     .put("type", connectionType)
@@ -583,10 +780,10 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                             }
                         }, sd)
                     }
-                    override fun onCreateFailure(e: String?) = worker.execute { closePeer("Answer failed: $e") }
+                    override fun onCreateFailure(e: String?) = workerExec { closePeer("Answer failed: $e") }
                 }, MediaConstraints())
             }
-            override fun onSetFailure(e: String?) = worker.execute { closePeer("Bad offer: $e") }
+            override fun onSetFailure(e: String?) = workerExec { closePeer("Bad offer: $e") }
         }, offer)
     }
 
@@ -628,7 +825,27 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         if (remoteDescSet) peer.addIceCandidate(ice) else pendingCandidates.add(ice)
     }
 
+    private fun cancelPcDisconnectTimer() {
+        try { pcDisconnectTimer?.cancel(false) } catch (_: Throwable) {}
+        pcDisconnectTimer = null
+    }
+
+    /** Phone-side watchdog: a DISCONNECTED WebRTC link is closed after about 10 s if it never recovers. */
+    private fun schedulePcDisconnect(myConn: String) {
+        cancelPcDisconnectTimer()
+        if (worker.isShutdown || worker.isTerminated) return
+        try {
+            pcDisconnectTimer = worker.schedule({
+                pcDisconnectTimer = null
+                if (!worker.isShutdown && !stopping && connectionId == myConn && pc != null) {
+                    closePeer("Connection lost. Ready")
+                }
+            }, 10, TimeUnit.SECONDS)
+        } catch (_: Throwable) {}
+    }
+
     private fun closePeer(newStatus: String?) {
+        cancelPcDisconnectTimer()
         stopAudio()
         audioWanted = false
         // Null the fields before disposing so a send from another thread never touches a disposed channel.
@@ -656,9 +873,13 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         connectionId = null
         remoteDescSet = false
         pendingCandidates.clear()
-        files.clear() // drop partial uploads from the old session
+        clearFiles() // drop partial uploads from the old session
         // The browser left or failed mid-drag: never leave a touch finger stuck down.
         try { ControlService.instance?.cancelDrag() } catch (_: Throwable) {}
+        // Browser left while Trackpad mode was on: turn it off so normal touches work again.
+        if (trackpadOn) {
+            try { ControlService.setTrackpadMode(false) } catch (_: Throwable) {}
+        }
         if (newStatus != null) status(newStatus)
     }
 
@@ -680,7 +901,21 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             }
             return
         }
-        if (t == "tap" || t == "long" || t == "swipe" || t == "down" || t == "move" || t == "up" ||
+        if (t == "key" && m.optString("k") == "send") {
+            // Old page v1.0.11 sends {t:"key", k:"send"}; give it the same verified Send
+            // routine and reply as {t:"send"} so it is not left without an answer.
+            inputHandler.post {
+                val svc = ControlService.instance
+                val id = m.optString("id")
+                if (svc == null) {
+                    reply(JSONObject().put("t", "send").put("id", id).put("ok", false).put("how", "").put("err", "control_off"))
+                } else {
+                    svc.handleSend(JSONObject().put("id", id), reply)
+                }
+            }
+            return
+        }
+        if (t == "tap" || t == "long" || t == "swipe" || t == "scroll" || t == "down" || t == "move" || t == "up" ||
             t == "key" || t == "text" || t == "ime" || t == "hover"
         ) {
             // Input goes straight to the high-priority input thread, never behind file or audio work.
@@ -693,19 +928,20 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         }
         when (t) {
             "ping" -> reply(JSONObject().put("t", "pong").put("id", m.opt("id")).put("ts", m.opt("ts")))
-            "cfg" -> worker.execute { if (started && !stopping) applyCfg(m) }
-            "touches" -> worker.execute {
+            "info_get" -> workerExec { if (started && !stopping) sendInfo() }
+            "cfg" -> workerExec { if (started && !stopping) applyCfg(m) }
+            "touches" -> workerExec {
                 if (started && !stopping) {
                     val ok = if (m.optBoolean("on", true)) ShowTaps.apply(this) else { ShowTaps.restore(this); true }
                     reply(JSONObject().put("t", "touches").put("phone", ok))
                 }
             }
-            "audio" -> worker.execute { if (started && !stopping) setAudio(m.optBoolean("on", false), reply) }
-            "rotate" -> worker.execute {
+            "audio" -> workerExec { if (started && !stopping) setAudio(m.optBoolean("on", false), reply) }
+            "rotate" -> workerExec {
                 val ok = ScreenRotate.rotate(this, m.optInt("d", 1))
                 reply(JSONObject().put("t", "rotate").put("ok", ok))
             }
-            "clip" -> worker.execute {
+            "clip" -> workerExec {
                 val s = m.optString("s", "")
                 val ok = try {
                     val cm = getSystemService(ClipboardManager::class.java)
@@ -714,7 +950,7 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                 } catch (_: Throwable) { false }
                 reply(JSONObject().put("t", "clip_ok").put("ok", ok))
             }
-            "clip_get" -> worker.execute {
+            "clip_get" -> workerExec {
                 var s = ""
                 val ok = try {
                     val cm = getSystemService(ClipboardManager::class.java)
@@ -723,47 +959,114 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
                 } catch (_: Throwable) { false }
                 reply(JSONObject().put("t", "clip").put("s", s).put("ok", ok))
             }
-            "file" -> worker.execute {
+            "file" -> workerExec {
                 val id = m.optString("id")
-                if (id.isNotEmpty()) {
-                    if (files.size >= 4) {
-                        // Do not throw away uploads already in progress; reject only this new one.
-                        reply(JSONObject().put("t", "file_done").put("id", id).put("ok", false).put("err", "too_many_files"))
-                    } else {
-                        files[id] = FileSession(sanitizeName(m.optString("name", "file")), m.optString("mime", "application/octet-stream").ifEmpty { "application/octet-stream" })
-                    }
+                if (id.isEmpty()) return@workerExec
+                val name = sanitizeName(m.optString("name", "file"))
+                val mime = m.optString("mime", "application/octet-stream").ifEmpty { "application/octet-stream" }
+                val declared = m.optLong("size", -1L)
+                if (declared < 0 || declared > MAX_FILE) {
+                    reply(JSONObject().put("t", "file_done").put("id", id).put("ok", false).put("name", name).put("err", "bad_size"))
+                    return@workerExec
                 }
+                if (files.size >= 4) {
+                    // Do not throw away uploads already in progress; reject only this new one.
+                    reply(JSONObject().put("t", "file_done").put("id", id).put("ok", false).put("name", name).put("err", "too_many_files"))
+                    return@workerExec
+                }
+                if (totalFileBytes + declared > MAX_TOTAL_FILE) {
+                    reply(JSONObject().put("t", "file_done").put("id", id).put("ok", false).put("name", name).put("err", "too_many_bytes"))
+                    return@workerExec
+                }
+                val ses = FileSession(name, mime, declared)
+                ses.lastAt = android.os.SystemClock.uptimeMillis()
+                files[id] = ses
+                totalFileBytes += declared
+                scheduleFileCleanup()
             }
-            "file_chunk" -> worker.execute {
+            "file_chunk" -> workerExec {
                 val id = m.optString("id")
-                val ses = files[id] ?: return@execute
-                val bytes = try { Base64.decode(m.optString("d", ""), Base64.DEFAULT) } catch (_: Throwable) { null } ?: return@execute
-                if (ses.got + bytes.size > MAX_FILE) { files.remove(id); return@execute }
-                ses.out.write(bytes)
-                ses.got += bytes.size
+                val ses = files[id] ?: return@workerExec
+                fun failFile(err: String) {
+                    files.remove(id)
+                    totalFileBytes = (totalFileBytes - ses.declared).coerceAtLeast(0)
+                    ses.chunks.clear()
+                    reply(JSONObject().put("t", "file_done").put("id", id).put("ok", false).put("name", ses.name).put("err", err))
+                }
+                val bytes = try { Base64.decode(m.optString("d", ""), Base64.DEFAULT) } catch (_: Throwable) { null }
+                if (bytes == null) { failFile("bad_chunk"); return@workerExec }
+                val i = m.optInt("i", -1)
+                val n = m.optInt("n", -1)
+                if (i < 0 || n < 1 || n > MAX_FILE_CHUNKS || i >= n) { failFile("bad_chunk"); return@workerExec }
+                if (ses.chunkCount < 0) ses.chunkCount = n
+                else if (ses.chunkCount != n) { failFile("bad_chunk"); return@workerExec }
+                if (bytes.isEmpty() && ses.declared > 0) { failFile("bad_chunk"); return@workerExec }
+                // H5: chunks must arrive strictly in order (no gaps, no duplicates, no reordering).
+                if (i != ses.nextIndex) { failFile("bad_chunk"); return@workerExec }
+                if (ses.received + bytes.size > ses.declared) { failFile("size_mismatch"); return@workerExec }
+                ses.chunks[i] = bytes
+                ses.received += bytes.size
+                ses.nextIndex++
+                ses.lastAt = android.os.SystemClock.uptimeMillis()
             }
-            "file_end" -> worker.execute {
+            "file_end" -> workerExec {
                 val id = m.optString("id")
                 val ses = files.remove(id)
                 if (ses == null) {
                     reply(JSONObject().put("t", "file_done").put("id", id).put("ok", false).put("err", "no_file"))
-                    return@execute
+                    return@workerExec
                 }
-                val err = saveDownload(ses.name, ses.mime, ses.out.toByteArray())
+                totalFileBytes = (totalFileBytes - ses.declared).coerceAtLeast(0)
+                val n = if (ses.declared == 0L) 0 else ses.chunkCount
+                var err: String? = null
+                if (ses.received != ses.declared) err = "size_mismatch"
+                else if (ses.declared == 0L) {
+                    if (ses.nextIndex != 0 || ses.chunks.isNotEmpty()) err = "incomplete"
+                } else if (n < 0 || ses.chunkCount != n || ses.nextIndex != n || ses.chunks.size != n) err = "incomplete"
+                else {
+                    for (i in 0 until n) {
+                        if (!ses.chunks.containsKey(i)) { err = "incomplete"; break }
+                    }
+                }
+                if (err == null) {
+                    var data: ByteArray? = null
+                    try {
+                        val out = ByteArrayOutputStream(ses.declared.toInt().coerceAtLeast(0))
+                        var ok = true
+                        for (i in 0 until n) {
+                            val part = ses.chunks[i]
+                            if (part == null) { err = "incomplete"; ok = false; break }
+                            out.write(part)
+                        }
+                        if (ok) {
+                            val b = out.toByteArray()
+                            if (b.size.toLong() != ses.declared) err = "size_mismatch" else data = b
+                        }
+                    } catch (_: Throwable) { data = null }
+                    if (err == null) {
+                        val bytes = data
+                        err = if (bytes == null) "size_mismatch" else saveDownload(ses.name, ses.mime, bytes)
+                    }
+                }
+                ses.chunks.clear()
                 reply(JSONObject().put("t", "file_done").put("id", id).put("ok", err == null).put("name", ses.name).put("err", err ?: ""))
             }
-            "tp_open" -> worker.execute {
+            "tp_open" -> workerExec {
                 if (ControlService.instance == null) {
                     reply(JSONObject().put("t", "tp_err").put("m", "control_off"))
                 } else {
                     // Trackpad mode only spawns the cursor on the phone screen; no pad screen opens.
-                    ControlService.setTrackpadMode(true)
-                    reply(JSONObject().put("t", "tp_ok").put("on", true))
+                    // Reply tp_ok only after the main thread really applied it.
+                    ControlService.setTrackpadModeResult(true) { ok ->
+                        if (ok) reply(JSONObject().put("t", "tp_ok").put("on", true))
+                        else reply(JSONObject().put("t", "tp_err").put("m", "overlay_blocked"))
+                    }
                 }
             }
-            "tp_close" -> worker.execute {
-                ControlService.setTrackpadMode(false)
-                reply(JSONObject().put("t", "tp").put("on", false))
+            "tp_close" -> workerExec {
+                ControlService.setTrackpadModeResult(false) {
+                    reply(JSONObject().put("t", "tp").put("on", false))
+                }
             }
             else -> {
                 val svc = ControlService.instance
@@ -793,11 +1096,41 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             .put("control", ControlService.instance != null)
             .put("paused", paused)
             .put("tp", trackpadOn)
+            .put("proto", 2)
             .put("mtu", if (bleMode) ble?.mtuValue() ?: 0 else 0)
         if (bleMode) ble?.sendJson(o.toString(), true) else send(dc, o)
     }
 
     // ---------------- trackpad, audio, clipboard, files ----------------
+
+    private fun clearFiles() {
+        files.clear()
+        totalFileBytes = 0L
+    }
+
+    /** M4: drop abandoned upload sessions after 60 s without a chunk so files never leak. */
+    private fun scheduleFileCleanup() {
+        if (fileCleanupScheduled || files.isEmpty()) return
+        fileCleanupScheduled = true
+        try {
+            worker.schedule({
+                fileCleanupScheduled = false
+                val now = android.os.SystemClock.uptimeMillis()
+                val it = files.entries.iterator()
+                while (it.hasNext()) {
+                    val e = it.next()
+                    if (now - e.value.lastAt > FILE_IDLE_MS) {
+                        totalFileBytes = (totalFileBytes - e.value.declared).coerceAtLeast(0)
+                        e.value.chunks.clear()
+                        it.remove()
+                    }
+                }
+                if (files.isNotEmpty()) scheduleFileCleanup()
+            }, FILE_IDLE_MS, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            fileCleanupScheduled = false
+        }
+    }
 
     /** Phone -> browser JSON from outside the worker (trackpad state changes). */
     fun sendToBrowser(o: JSONObject) {
@@ -809,6 +1142,8 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
     fun setTrackpad(on: Boolean) {
         trackpadOn = on
         sendToBrowser(JSONObject().put("t", "tp").put("on", on))
+        // Keep the "Turn off Trackpad" notification action in step with the real state.
+        main.post { if (started && !stopping) status(AppState.status) }
     }
 
     private fun startAudioFor(proj: MediaProjection?) {
@@ -829,6 +1164,10 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         }
         if (on) {
             audioWanted = true
+            // Add the microphone FGS type before recording so audio keeps working in the background.
+            if (Build.VERSION.SDK_INT >= 30 && hasMicPermission() && isAppVisible()) {
+                foreground(!paused, if (paused) "Paused. Tap to resume mirroring" else "Streaming phone audio")
+            }
             val proj = capture?.projection()
             if (audio == null) startAudioFor(proj)
             if (audio != null) reply(JSONObject().put("t", "audio").put("on", true))
@@ -905,14 +1244,15 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             val pm = getSystemService(PowerManager::class.java)
             if (on) {
                 if (wakeLock?.isHeld != true) {
+                    // No fixed 12 h timeout: held for the whole session and released in wake(false) on Stop.
                     wakeLock = pm.newWakeLock(
                         PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
                         "MirrorPro:screen"
-                    ).also { it.acquire(12 * 60 * 60 * 1000L) }
+                    ).also { it.acquire() }
                 }
                 if (cpuLock?.isHeld != true) {
                     cpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MirrorPro:link")
-                        .also { it.acquire(12 * 60 * 60 * 1000L) }
+                        .also { it.acquire() }
                 }
             } else {
                 wakeLock?.let { if (it.isHeld) it.release() }
@@ -945,14 +1285,21 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
             this, 1, Intent(this, MirrorService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        return Notification.Builder(this, CHANNEL)
+        val b = Notification.Builder(this, CHANNEL)
             .setContentTitle("Mirror Pro is sharing your screen")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build())
-            .build()
+        if (trackpadOn) {
+            val tpOff = PendingIntent.getService(
+                this, 3, Intent(this, MirrorService::class.java).setAction(ACTION_TRACKPAD_OFF),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            b.addAction(Notification.Action.Builder(null, "Turn off Trackpad", tpOff).build())
+        }
+        return b.build()
     }
 
     /** Main thread. Idempotent. */
@@ -966,28 +1313,31 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         ScreenDim.restore(this)
         ScreenRotate.restore(this)
         ShowTaps.restore(this)
+        cancelPcDisconnectTimer()
         trackpadOn = false
         try { ControlService.setTrackpadMode(false) } catch (_: Throwable) {}
         try { ControlService.instance?.hideHover() } catch (_: Throwable) {}
         try { ControlService.instance?.cancelDrag() } catch (_: Throwable) {}
+        try { ControlService.instance?.cancelSendJob() } catch (_: Throwable) {}
         AppState.setPaused(false)
         val done = java.util.concurrent.CountDownLatch(1)
-        worker.execute {
+        workerExec {
             try {
-                remotePeer?.let { signaling?.send("LEAVE", it, null) }
-                closePeer(null)
-                ble?.stop(); ble = null
-                jpeg?.stop(); jpeg = null
-                stopAudio()
-                files.clear()
-                signaling?.close(); signaling = null
-                capture?.stopCapture(); capture?.dispose(); capture = null
-                track?.dispose(); track = null
-                source?.dispose(); source = null
-                helper?.dispose(); helper = null
-                factory?.dispose(); factory = null
-                eglBase?.release(); eglBase = null
-            } catch (_: Throwable) {
+                try { remotePeer?.let { signaling?.send("LEAVE", it, null) } } catch (_: Throwable) {}
+                try { closePeer(null) } catch (_: Throwable) {}
+                try { ble?.stop() } catch (_: Throwable) {}; ble = null
+                try { jpeg?.stop() } catch (_: Throwable) {}; jpeg = null
+                try { stopAudio() } catch (_: Throwable) {}
+                try { clearFiles() } catch (_: Throwable) {}
+                try { signaling?.close() } catch (_: Throwable) {}; signaling = null
+                val cap = capture; capture = null
+                try { cap?.stopCapture() } catch (_: Throwable) {}
+                try { cap?.dispose() } catch (_: Throwable) {}
+                try { track?.dispose() } catch (_: Throwable) {}; track = null
+                try { source?.dispose() } catch (_: Throwable) {}; source = null
+                try { helper?.dispose() } catch (_: Throwable) {}; helper = null
+                try { factory?.dispose() } catch (_: Throwable) {}; factory = null
+                try { eglBase?.release() } catch (_: Throwable) {}; eglBase = null
             } finally { done.countDown() }
         }
         Thread {
@@ -1001,9 +1351,12 @@ class MirrorService : Service(), PeerJsSignaling.Listener, BleServer.Events {
         stopSelf()
     }
 
-    private class FileSession(val name: String, val mime: String) {
-        val out = ByteArrayOutputStream()
-        var got = 0
+    private class FileSession(val name: String, val mime: String, val declared: Long) {
+        var chunkCount = -1
+        var received = 0L
+        var nextIndex = 0
+        var lastAt = 0L
+        val chunks = HashMap<Int, ByteArray>()
     }
 
     /** SdpObserver with no-op defaults. */
